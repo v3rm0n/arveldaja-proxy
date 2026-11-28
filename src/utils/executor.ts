@@ -2,15 +2,31 @@ import { PendingChange, ApiCredentials } from '../types';
 
 const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
 
-// Ensure a resolved request URL stays on the configured API host. `new URL(path, base)`
-// will silently discard the base if `path` contains its own scheme/authority (e.g. an
-// absolute "https://evil.com/..."), which would send the signed auth headers to an
-// arbitrary host. Reject anything that doesn't resolve to the base origin.
-function assertSameOrigin(url: URL, baseUrl: string): void {
-  const baseOrigin = new URL(baseUrl).origin;
-  if (url.origin !== baseOrigin) {
+// Ensure a resolved request URL stays on the configured API host AND within
+// its base path (e.g. /v1/). `new URL(path, base)` silently discards the base
+// if `path` contains a scheme/authority ("https://evil.com/...") or escapes
+// the base path via leading "//" or ".." segments.
+function resolveApiUrl(rawPath: string, rawBaseUrl: string): URL {
+  const baseUrl = rawBaseUrl.endsWith('/') ? rawBaseUrl : `${rawBaseUrl}/`;
+  const parsedBase = new URL(baseUrl);
+  const basePathPrefix = parsedBase.pathname; // always ends with '/'
+
+  const apiPath = rawPath.replace(/^\/proxy/, '');
+  // Strip any leading base path prefix (e.g. /v1/) and all leading slashes
+  // so relative resolution stays inside baseUrl.
+  const withoutBasePrefix = apiPath.startsWith(basePathPrefix)
+    ? apiPath.slice(basePathPrefix.length)
+    : apiPath.replace(/^\/v1\//, '');
+  const cleanPath = withoutBasePrefix.replace(/^\/+/, '');
+
+  const url = new URL(cleanPath, baseUrl);
+  if (url.origin !== parsedBase.origin) {
     throw new Error(`Refusing to forward request to non-allowlisted host: ${url.origin}`);
   }
+  if (!url.pathname.startsWith(basePathPrefix)) {
+    throw new Error(`Refusing to forward request outside API base path: ${url.pathname}`);
+  }
+  return url;
 }
 
 export async function executeChange(change: PendingChange): Promise<any> {
@@ -26,15 +42,7 @@ export async function executeChange(change: PendingChange): Promise<any> {
     throw new Error('API credentials not configured');
   }
   
-  // Convert proxy path to API path: /proxy/v1/xxx -> /v1/xxx
-  const apiPath = change.path.replace(/^\/proxy/, '');
-  
-  // Build full URL - strip /v1 from path since baseUrl already has it
-  const baseUrl = credentials.baseUrl.endsWith('/') ? credentials.baseUrl : credentials.baseUrl + '/';
-  const pathWithoutV1 = apiPath.replace(/^\/v1\//, '');
-  const cleanPath = pathWithoutV1.startsWith('/') ? pathWithoutV1.slice(1) : pathWithoutV1;
-  const url = new URL(cleanPath, baseUrl);
-  assertSameOrigin(url, baseUrl);
+  const url = resolveApiUrl(change.path, credentials.baseUrl);
   Object.entries(change.query).forEach(([key, value]) => {
     if (value) url.searchParams.append(key, value);
   });
@@ -42,9 +50,8 @@ export async function executeChange(change: PendingChange): Promise<any> {
   // Import auth module dynamically to avoid circular deps
   const { signRequest } = await import('./auth');
   
-  // Generate fresh auth headers - path must include /v1 prefix for signing
-  const signPath = apiPath.startsWith('/v1/') ? apiPath : '/v1' + (apiPath.startsWith('/') ? apiPath : '/' + apiPath);
-  const authHeaders = signRequest(change.method, signPath, credentials);
+  // Generate fresh auth headers using the exact resolved pathname
+  const authHeaders = signRequest(change.method, url.pathname, credentials);
   
   // Transform body format if needed (transactions -> postings)
   let requestBody = change.body;
@@ -134,24 +141,13 @@ export async function forwardReadRequest(
     throw new Error('API credentials not configured');
   }
   
-  // Normalize path to avoid duplicating /v1 when callers pass /v1/* or /proxy/v1/*
-  const apiPath = path.replace(/^\/proxy/, '');
-  const normalizedPath = apiPath.startsWith('/v1/')
-    ? apiPath
-    : `/v1${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`;
-
-  // Build full URL from normalized path (without leading /v1)
-  const baseUrl = credentials.baseUrl.endsWith('/') ? credentials.baseUrl : credentials.baseUrl + '/';
-  const pathWithoutV1 = normalizedPath.replace(/^\/v1\//, '');
-  const cleanPath = pathWithoutV1.startsWith('/') ? pathWithoutV1.slice(1) : pathWithoutV1;
-  const url = new URL(cleanPath, baseUrl);
-  assertSameOrigin(url, baseUrl);
+  const url = resolveApiUrl(path, credentials.baseUrl);
   Object.entries(query).forEach(([key, value]) => {
     if (value) url.searchParams.append(key, value);
   });
   
   const { signRequest } = await import('./auth');
-  const authHeaders = signRequest(method, normalizedPath, credentials);
+  const authHeaders = signRequest(method, url.pathname, credentials);
   
   const response = await fetch(url.toString(), {
     method,

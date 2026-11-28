@@ -18,7 +18,7 @@ const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
 router.get('/status', (_req, res) => {
   const apiBaseUrl = process.env.API_BASE_URL || DEFAULT_BASE_URL;
   const environment = /demo/i.test(apiBaseUrl) ? 'demo' : 'production';
-  const authRequired = Boolean(process.env.PROXY_AUTH_TOKEN);
+  const authRequired = Boolean(process.env.APPROVAL_AUTH_TOKEN || process.env.PROXY_AUTH_TOKEN);
   const credentialsConfigured = Boolean(
     process.env.API_KEY_ID && process.env.API_KEY_PUBLIC && process.env.API_KEY_PASSWORD
   );

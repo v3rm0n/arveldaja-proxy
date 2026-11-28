@@ -4,10 +4,38 @@ import { createPendingChange, createChangeset } from '../db';
 import { Changeset } from '../types';
 
 // HTTP methods that modify data and require approval
-const WRITE_METHODS = ['POST', 'PATCH', 'PUT', 'DELETE'];
+const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+const READ_METHODS = new Set(['GET']);
+
+// Headers safe to persist in the audit log. Sensitive headers (Authorization,
+// X-Proxy-Token, Cookie, etc.) must never be stored in SQLite or returned by
+// read endpoints.
+const SAFE_CAPTURED_HEADERS = new Set([
+  'content-type',
+  'accept',
+  'accept-language',
+  'user-agent',
+  'x-changeset-id',
+]);
 
 export function isWriteOperation(method: string): boolean {
-  return WRITE_METHODS.includes(method.toUpperCase());
+  return WRITE_METHODS.has(method.toUpperCase());
+}
+
+export function isReadOperation(method: string): boolean {
+  return READ_METHODS.has(method.toUpperCase());
+}
+
+export function sanitizeCapturedHeaders(
+  headers: Request['headers']
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (!SAFE_CAPTURED_HEADERS.has(lower) || value === undefined) continue;
+    sanitized[lower] = Array.isArray(value) ? value.join(', ') : String(value);
+  }
+  return sanitized;
 }
 
 export function captureMiddleware(
@@ -40,9 +68,7 @@ export function captureMiddleware(
       method: req.method,
       path: req.path,
       originalUrl: req.originalUrl,
-      headers: Object.fromEntries(
-        Object.entries(req.headers).map(([k, v]) => [k, String(v)])
-      ),
+      headers: sanitizeCapturedHeaders(req.headers),
       body: body,
       query: req.query as Record<string, string>,
       status: 'pending',
