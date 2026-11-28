@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'crypto';
-import { createPendingChange, createChangeset } from '../db';
+import { createPendingChange, createChangeset, getChangesetById } from '../db';
 import { Changeset } from '../types';
 
 // HTTP methods that modify data and require approval
@@ -121,7 +121,29 @@ export function captureMiddleware(
       });
     });
   } else {
-    doCreateChange(changesetId);
+    getChangesetById(changesetId).then((existing) => {
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          error: `Changeset not found: ${changesetId}`,
+        });
+        return;
+      }
+      if (existing.status !== 'pending') {
+        res.status(400).json({
+          success: false,
+          error: `Cannot add changes to a ${existing.status} changeset`,
+        });
+        return;
+      }
+      doCreateChange(existing.id);
+    }).catch((error) => {
+      console.error('Failed to validate changeset:', error);
+      res.status(500).json({
+        success: false,
+        error: 'Failed to validate changeset for change',
+      });
+    });
   }
 }
 

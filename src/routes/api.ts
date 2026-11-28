@@ -9,7 +9,7 @@ import {
 } from '../db';
 import { executeChange } from '../utils/executor';
 import { invalidateJournalsCache } from '../utils/journals';
-import { tryAcquire, release } from '../utils/locks';
+import { tryAcquire, releaseAll } from '../utils/locks';
 
 const router = Router();
 const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
@@ -60,16 +60,19 @@ router.get('/changes/:id', async (req, res) => {
 
 // Approve a change
 router.post('/changes/:id/approve', async (req, res) => {
-  const lockKey = `change:${req.params.id}`;
-  // Serialize approval of a given change so two concurrent requests can't both
-  // pass the pending-status check and execute the underlying write twice.
-  if (!tryAcquire(lockKey)) {
+  const changeLock = `change:${req.params.id}`;
+  // Serialize approval of a given change (and coordinate with its parent
+  // changeset) so concurrent single-change and changeset approvals cannot
+  // execute the underlying write twice.
+  if (!tryAcquire(changeLock)) {
     return res.status(409).json({
       success: false,
       error: 'Change is already being processed',
     });
   }
 
+  const heldLocks = [changeLock];
+  const resolvedBy = req.body?.resolvedBy || 'reviewer';
   let loadedChange: Awaited<ReturnType<typeof getPendingChangeById>> = null;
   try {
     loadedChange = await getPendingChangeById(req.params.id);
@@ -77,14 +80,23 @@ router.post('/changes/:id/approve', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Change not found' });
     }
 
+    if (loadedChange.changesetId) {
+      const csLock = `changeset:${loadedChange.changesetId}`;
+      if (!tryAcquire(csLock)) {
+        return res.status(409).json({
+          success: false,
+          error: 'Parent changeset is already being processed',
+        });
+      }
+      heldLocks.push(csLock);
+    }
+
     if (loadedChange.status !== 'pending') {
       return res.status(400).json({
         success: false,
-        error: `Change is already ${loadedChange.status}`
+        error: `Change is already ${loadedChange.status}`,
       });
     }
-
-    const resolvedBy = req.body.resolvedBy || 'reviewer';
 
     // Execute the change
     const result = await executeChange(loadedChange);
@@ -113,7 +125,6 @@ router.post('/changes/:id/approve', async (req, res) => {
   } catch (error) {
     console.error('Error approving change:', error);
 
-    const resolvedBy = req.body.resolvedBy || 'reviewer';
     // Update status with execution error
     await updatePendingChangeStatus(
       req.params.id,
@@ -133,16 +144,36 @@ router.post('/changes/:id/approve', async (req, res) => {
       details: error instanceof Error ? error.message : 'Unknown error',
     });
   } finally {
-    release(lockKey);
+    releaseAll(heldLocks);
   }
 });
 
 // Reject a change
 router.post('/changes/:id/reject', async (req, res) => {
+  const changeLock = `change:${req.params.id}`;
+  if (!tryAcquire(changeLock)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Change is already being processed',
+    });
+  }
+
+  const heldLocks = [changeLock];
   try {
     const change = await getPendingChangeById(req.params.id);
     if (!change) {
       return res.status(404).json({ success: false, error: 'Change not found' });
+    }
+
+    if (change.changesetId) {
+      const csLock = `changeset:${change.changesetId}`;
+      if (!tryAcquire(csLock)) {
+        return res.status(409).json({
+          success: false,
+          error: 'Parent changeset is already being processed',
+        });
+      }
+      heldLocks.push(csLock);
     }
     
     if (change.status !== 'pending') {
@@ -152,8 +183,8 @@ router.post('/changes/:id/reject', async (req, res) => {
       });
     }
     
-    const resolvedBy = req.body.resolvedBy || 'reviewer';
-    const reason = typeof req.body.reason === 'string' && req.body.reason.trim()
+    const resolvedBy = req.body?.resolvedBy || 'reviewer';
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
       ? req.body.reason.trim()
       : undefined;
     
@@ -178,17 +209,54 @@ router.post('/changes/:id/reject', async (req, res) => {
   } catch (error) {
     console.error('Error rejecting change:', error);
     res.status(500).json({ success: false, error: 'Failed to reject change' });
+  } finally {
+    releaseAll(heldLocks);
   }
 });
 
 // Delete a change
 router.delete('/changes/:id', async (req, res) => {
+  const changeLock = `change:${req.params.id}`;
+  if (!tryAcquire(changeLock)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Change is already being processed',
+    });
+  }
+
+  const heldLocks = [changeLock];
   try {
-    await deletePendingChange(req.params.id);
+    const change = await getPendingChangeById(req.params.id);
+    if (!change) {
+      return res.status(404).json({ success: false, error: 'Change not found' });
+    }
+
+    if (change.changesetId) {
+      const csLock = `changeset:${change.changesetId}`;
+      if (!tryAcquire(csLock)) {
+        return res.status(409).json({
+          success: false,
+          error: 'Parent changeset is already being processed',
+        });
+      }
+      heldLocks.push(csLock);
+    }
+
+    const deleted = await deletePendingChange(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Change not found' });
+    }
+
+    if (change.changesetId) {
+      await syncChangesetStatus(change.changesetId, 'reviewer');
+    }
+
     res.json({ success: true, message: 'Change deleted' });
   } catch (error) {
     console.error('Error deleting change:', error);
     res.status(500).json({ success: false, error: 'Failed to delete change' });
+  } finally {
+    releaseAll(heldLocks);
   }
 });
 

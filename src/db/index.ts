@@ -531,6 +531,44 @@ export async function getPendingChangeById(id: string): Promise<PendingChange | 
   });
 }
 
+export async function getPendingChangesByIds(ids: string[]): Promise<PendingChange[]> {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      reject(new Error('Database not initialized'));
+      return;
+    }
+    if (ids.length === 0) {
+      resolve([]);
+      return;
+    }
+
+    const placeholders = ids.map(() => '?').join(',');
+    db.all(`SELECT * FROM pending_changes WHERE id IN (${placeholders})`, ids, (err, rows: any[]) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(rows.map(row => ({
+        id: row.id,
+        changesetId: row.changeset_id,
+        method: row.method,
+        path: row.path,
+        originalUrl: row.original_url,
+        headers: JSON.parse(row.headers),
+        body: row.body,
+        query: JSON.parse(row.query),
+        status: row.status,
+        createdAt: row.created_at,
+        resolvedAt: row.resolved_at,
+        resolvedBy: row.resolved_by,
+        response: row.response,
+        error: row.error,
+        rejectionReason: row.rejection_reason ?? null,
+      })));
+    });
+  });
+}
+
 export async function updatePendingChangeStatus(
   id: string,
   status: 'approved' | 'rejected',
@@ -538,7 +576,7 @@ export async function updatePendingChangeStatus(
   response?: string,
   error?: string,
   rejectionReason?: string
-): Promise<void> {
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -548,7 +586,7 @@ export async function updatePendingChangeStatus(
     db.run(
       `UPDATE pending_changes 
        SET status = ?, resolved_at = ?, resolved_by = ?, response = ?, error = ?, rejection_reason = ?
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'pending'`,
       [
         status,
         new Date().toISOString(),
@@ -558,29 +596,29 @@ export async function updatePendingChangeStatus(
         rejectionReason || null,
         id,
       ],
-      (err) => {
+      function (err) {
         if (err) reject(err);
-        else resolve();
+        else resolve((this.changes ?? 0) > 0);
       }
     );
   });
 }
 
-export async function deletePendingChange(id: string): Promise<void> {
+export async function deletePendingChange(id: string): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
       return;
     }
     
-    db.run('DELETE FROM pending_changes WHERE id = ?', id, (err) => {
+    db.run('DELETE FROM pending_changes WHERE id = ?', id, function (err) {
       if (err) reject(err);
-      else resolve();
+      else resolve((this.changes ?? 0) > 0);
     });
   });
 }
 
-export async function deleteChangeset(id: string): Promise<void> {
+export async function deleteChangeset(id: string): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -588,9 +626,9 @@ export async function deleteChangeset(id: string): Promise<void> {
     }
     
     // Changes will be deleted automatically due to ON DELETE CASCADE
-    db.run('DELETE FROM changesets WHERE id = ?', id, (err) => {
+    db.run('DELETE FROM changesets WHERE id = ?', id, function (err) {
       if (err) reject(err);
-      else resolve();
+      else resolve((this.changes ?? 0) > 0);
     });
   });
 }
@@ -677,10 +715,14 @@ export async function deleteOpeningBalance(account: string): Promise<boolean> {
   });
 }
 
-export async function moveChangesToChangeset(changeIds: string[], changesetId: string): Promise<void> {
+export async function moveChangesToChangeset(changeIds: string[], changesetId: string): Promise<number> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
+      return;
+    }
+    if (changeIds.length === 0) {
+      resolve(0);
       return;
     }
     
@@ -688,11 +730,11 @@ export async function moveChangesToChangeset(changeIds: string[], changesetId: s
     const placeholders = changeIds.map(() => '?').join(',');
     
     db.run(
-      `UPDATE pending_changes SET changeset_id = ? WHERE id IN (${placeholders})`,
+      `UPDATE pending_changes SET changeset_id = ? WHERE id IN (${placeholders}) AND status = 'pending'`,
       [changesetId, ...changeIds],
-      (err) => {
+      function (err) {
         if (err) reject(err);
-        else resolve();
+        else resolve(this.changes ?? 0);
       }
     );
   });

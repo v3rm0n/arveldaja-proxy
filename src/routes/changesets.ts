@@ -4,15 +4,17 @@ import {
   createChangeset,
   getChangesets,
   getChangesetWithChanges,
+  getPendingChangesByIds,
   updateChangesetStatus,
   updatePendingChangeStatus,
+  syncChangesetStatus,
   deleteChangeset,
   deleteChangesets,
   moveChangesToChangeset,
 } from '../db';
 import { executeChange } from '../utils/executor';
 import { invalidateJournalsCache } from '../utils/journals';
-import { tryAcquire, release } from '../utils/locks';
+import { tryAcquire, tryAcquireAll, releaseAll } from '../utils/locks';
 
 const router = Router();
 
@@ -45,16 +47,16 @@ router.get('/changesets/:id', async (req, res) => {
 // Create a new changeset
 router.post('/changesets', async (req, res) => {
   try {
-    const { name, description } = req.body;
+    const { name, description } = req.body ?? {};
     
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ success: false, error: 'Changeset name is required' });
     }
     
     const changeset = {
       id: randomUUID(),
       name: name.trim(),
-      description: description?.trim(),
+      description: typeof description === 'string' ? description.trim() : undefined,
       status: 'pending' as const,
       createdAt: new Date().toISOString(),
       resolvedAt: null,
@@ -76,16 +78,18 @@ router.post('/changesets', async (req, res) => {
 
 // Approve all changes in a changeset
 router.post('/changesets/:id/approve', async (req, res) => {
-  const lockKey = `changeset:${req.params.id}`;
-  // Serialize approval of a given changeset so two concurrent requests can't both
-  // pass the pending-status check and execute the same changes twice.
-  if (!tryAcquire(lockKey)) {
+  const csLock = `changeset:${req.params.id}`;
+  // Serialize approval of a given changeset AND all of its child changes so
+  // concurrent single-change and changeset requests can't execute the same
+  // write twice.
+  if (!tryAcquire(csLock)) {
     return res.status(409).json({
       success: false,
       error: 'Changeset is already being processed',
     });
   }
 
+  const heldLocks = [csLock];
   try {
     const result = await getChangesetWithChanges(req.params.id);
     if (!result) {
@@ -97,11 +101,11 @@ router.post('/changesets/:id/approve', async (req, res) => {
     if (changeset.status !== 'pending') {
       return res.status(400).json({
         success: false,
-        error: `Changeset is already ${changeset.status}`
+        error: `Changeset is already ${changeset.status}`,
       });
     }
 
-    const resolvedBy = req.body.resolvedBy || 'reviewer';
+    const resolvedBy = req.body?.resolvedBy || 'reviewer';
     const pendingChanges = changes.filter(c => c.status === 'pending');
 
     if (pendingChanges.length === 0) {
@@ -110,6 +114,15 @@ router.post('/changesets/:id/approve', async (req, res) => {
         error: 'Changeset has no pending changes to approve',
       });
     }
+
+    const childLocks = tryAcquireAll(pendingChanges.map(c => `change:${c.id}`));
+    if (!childLocks) {
+      return res.status(409).json({
+        success: false,
+        error: 'One or more changes in this changeset are already being processed',
+      });
+    }
+    heldLocks.push(...childLocks);
 
     const results: { changeId: string; success: boolean; error?: string }[] = [];
     let hasErrors = false;
@@ -139,9 +152,9 @@ router.post('/changesets/:id/approve', async (req, res) => {
       }
     }
 
-    // Update changeset status
-    const finalStatus = hasErrors ? 'rejected' : 'approved';
-    await updateChangesetStatus(changeset.id, finalStatus, resolvedBy);
+    // Sync changeset status based on all child changes (including any previously
+    // rejected changes in this changeset).
+    const finalStatus = await syncChangesetStatus(changeset.id, resolvedBy);
 
     // A write may have created new journals; drop the cached journal list so
     // balance views reflect the change immediately.
@@ -162,6 +175,7 @@ router.post('/changesets/:id/approve', async (req, res) => {
           }
         : {}),
       changesetId: changeset.id,
+      changesetStatus: finalStatus,
       results,
     });
   } catch (error) {
@@ -172,12 +186,21 @@ router.post('/changesets/:id/approve', async (req, res) => {
       details: error instanceof Error ? error.message : 'Unknown error',
     });
   } finally {
-    release(lockKey);
+    releaseAll(heldLocks);
   }
 });
 
 // Reject all changes in a changeset
 router.post('/changesets/:id/reject', async (req, res) => {
+  const csLock = `changeset:${req.params.id}`;
+  if (!tryAcquire(csLock)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Changeset is already being processed',
+    });
+  }
+
+  const heldLocks = [csLock];
   try {
     const result = await getChangesetWithChanges(req.params.id);
     if (!result) {
@@ -192,24 +215,32 @@ router.post('/changesets/:id/reject', async (req, res) => {
         error: `Changeset is already ${changeset.status}` 
       });
     }
+
+    const pendingChanges = changes.filter(c => c.status === 'pending');
+    const childLocks = tryAcquireAll(pendingChanges.map(c => `change:${c.id}`));
+    if (!childLocks) {
+      return res.status(409).json({
+        success: false,
+        error: 'One or more changes in this changeset are already being processed',
+      });
+    }
+    heldLocks.push(...childLocks);
     
-    const resolvedBy = req.body.resolvedBy || 'reviewer';
-    const reason = typeof req.body.reason === 'string' && req.body.reason.trim()
+    const resolvedBy = req.body?.resolvedBy || 'reviewer';
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
       ? req.body.reason.trim()
       : 'Changeset rejected';
     
     // Reject all pending changes
-    for (const change of changes) {
-      if (change.status === 'pending') {
-        await updatePendingChangeStatus(
-          change.id,
-          'rejected',
-          resolvedBy,
-          undefined,
-          undefined,
-          reason
-        );
-      }
+    for (const change of pendingChanges) {
+      await updatePendingChangeStatus(
+        change.id,
+        'rejected',
+        resolvedBy,
+        undefined,
+        undefined,
+        reason
+      );
     }
     
     // Update changeset status
@@ -223,19 +254,35 @@ router.post('/changesets/:id/reject', async (req, res) => {
   } catch (error) {
     console.error('Error rejecting changeset:', error);
     res.status(500).json({ success: false, error: 'Failed to reject changeset' });
+  } finally {
+    releaseAll(heldLocks);
   }
 });
 
 // Add changes to a changeset
 router.post('/changesets/:id/changes', async (req, res) => {
+  const targetId = req.params.id;
+  const { changeIds } = req.body ?? {};
+
+  if (!Array.isArray(changeIds) || changeIds.length === 0) {
+    return res.status(400).json({ success: false, error: 'changeIds array is required' });
+  }
+
+  const normalizedIds = [...new Set(changeIds.map(id => String(id)))];
+  const initialLocks = tryAcquireAll([
+    `changeset:${targetId}`,
+    ...normalizedIds.map(id => `change:${id}`),
+  ]);
+  if (!initialLocks) {
+    return res.status(409).json({
+      success: false,
+      error: 'Changeset or one of the specified changes is already being processed',
+    });
+  }
+
+  const heldLocks = [...initialLocks];
   try {
-    const { changeIds } = req.body;
-    
-    if (!Array.isArray(changeIds) || changeIds.length === 0) {
-      return res.status(400).json({ success: false, error: 'changeIds array is required' });
-    }
-    
-    const changeset = await getChangesetWithChanges(req.params.id);
+    const changeset = await getChangesetWithChanges(targetId);
     if (!changeset) {
       return res.status(404).json({ success: false, error: 'Changeset not found' });
     }
@@ -246,28 +293,95 @@ router.post('/changesets/:id/changes', async (req, res) => {
         error: 'Cannot add changes to a non-pending changeset' 
       });
     }
+
+    const foundChanges = await getPendingChangesByIds(normalizedIds);
+    if (foundChanges.length !== normalizedIds.length) {
+      return res.status(404).json({
+        success: false,
+        error: 'One or more specified changes were not found',
+      });
+    }
+
+    const nonPending = foundChanges.filter(c => c.status !== 'pending');
+    if (nonPending.length > 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Only pending changes can be moved between changesets',
+      });
+    }
+
+    const sourceChangesetIds = [
+      ...new Set(
+        foundChanges
+          .map(c => c.changesetId)
+          .filter((id): id is string => Boolean(id) && id !== targetId)
+      ),
+    ];
+
+    if (sourceChangesetIds.length > 0) {
+      const sourceLocks = tryAcquireAll(sourceChangesetIds.map(id => `changeset:${id}`));
+      if (!sourceLocks) {
+        return res.status(409).json({
+          success: false,
+          error: 'Source changeset is already being processed',
+        });
+      }
+      heldLocks.push(...sourceLocks);
+    }
     
     // Move changes to this changeset
-    await moveChangesToChangeset(changeIds, req.params.id);
+    const movedCount = await moveChangesToChangeset(normalizedIds, targetId);
+
+    // Re-sync any source changesets whose last pending change was moved out
+    for (const sourceId of sourceChangesetIds) {
+      await syncChangesetStatus(sourceId, 'reviewer');
+    }
     
     res.json({ 
       success: true, 
-      message: `Added ${changeIds.length} changes to changeset`,
+      message: `Added ${movedCount} changes to changeset`,
     });
   } catch (error) {
     console.error('Error adding changes to changeset:', error);
     res.status(500).json({ success: false, error: 'Failed to add changes to changeset' });
+  } finally {
+    releaseAll(heldLocks);
   }
 });
 
 // Delete a changeset
 router.delete('/changesets/:id', async (req, res) => {
+  const csLock = `changeset:${req.params.id}`;
+  if (!tryAcquire(csLock)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Changeset is already being processed',
+    });
+  }
+
+  const heldLocks = [csLock];
   try {
+    const existing = await getChangesetWithChanges(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Changeset not found' });
+    }
+
+    const childLocks = tryAcquireAll(existing.changes.map(c => `change:${c.id}`));
+    if (!childLocks) {
+      return res.status(409).json({
+        success: false,
+        error: 'One or more changes in this changeset are already being processed',
+      });
+    }
+    heldLocks.push(...childLocks);
+
     await deleteChangeset(req.params.id);
     res.json({ success: true, message: 'Changeset deleted' });
   } catch (error) {
     console.error('Error deleting changeset:', error);
     res.status(500).json({ success: false, error: 'Failed to delete changeset' });
+  } finally {
+    releaseAll(heldLocks);
   }
 });
 

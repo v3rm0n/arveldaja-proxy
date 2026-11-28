@@ -21,3 +21,24 @@ export function tryAcquire(key: string): boolean {
 export function release(key: string): void {
   inFlight.delete(key);
 }
+
+/**
+ * Atomically acquire all provided keys, or none if any key is already held.
+ * Returns the deduplicated list of acquired keys, or null if blocked.
+ */
+export function tryAcquireAll(keys: string[]): string[] | null {
+  const unique = [...new Set(keys.filter(Boolean))];
+  for (const key of unique) {
+    if (inFlight.has(key)) return null;
+  }
+  for (const key of unique) {
+    inFlight.add(key);
+  }
+  return unique;
+}
+
+export function releaseAll(keys: string[]): void {
+  for (const key of keys) {
+    inFlight.delete(key);
+  }
+}

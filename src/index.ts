@@ -206,6 +206,18 @@ app.get('/test-connection', async (req, res) => {
   }
 });
 
+// Global JSON error handler (malformed JSON, CORS rejections, unexpected errors)
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err?.message === 'Not allowed by CORS') {
+    return res.status(403).json({ success: false, error: 'Not allowed by CORS' });
+  }
+  if (err instanceof SyntaxError && 'status' in err && (err as any).status === 400) {
+    return res.status(400).json({ success: false, error: 'Invalid JSON request body' });
+  }
+  console.error('Unhandled request error:', err);
+  return res.status(500).json({ success: false, error: 'Internal server error' });
+});
+
 // Initialize and start
 async function start() {
   try {
