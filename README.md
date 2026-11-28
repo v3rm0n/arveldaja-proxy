@@ -9,23 +9,29 @@ A safety layer proxy for Estonian e-Financials (e-arveldaja) API that allows AI 
 ## Features
 
 - **Read-Only by Default**: AI agents can freely query all data (accounts, journals, transactions, invoices)
-- **Write Protection**: All POST/PATCH/PUT/DELETE operations are captured and queued for approval
-- **Beautiful UI**: Web interface with specialized visualization for double-entry bookkeeping
-- **MCP Server**: AI assistants can interact through Model Context Protocol
-- **Audit Trail**: Complete history of all proposed and executed changes
+- **Write Protection**: All POST/PATCH/PUT/DELETE operations are captured and queued for human approval
+- **Safety-First Review UI**: Tabbed web interface with Demo vs. Production environment indicators, specialized double-entry journal visualization (for both simplified `transactions` and native `postings`), bodyless `DELETE` previews, non-destructive background refresh, unified approval modals, and `/review/:id` deep links
+- **Balances & Opening Balances**: Interactive Chart of Accounts with period presets, instant search, account-class filters, expandable dimensions, and local opening balance management (including automatic `INITIAL` journal discovery)
+- **MCP Server**: AI assistants can interact through Model Context Protocol (Streamable HTTP at `/mcp` or standalone stdio)
+- **Audit Trail**: Complete SQLite history separating human rejection reasons from API execution errors, with automatic parent changeset status syncing
 - **Secure**: HMAC-SHA-384 authentication compatible with e-Financials API
 
 ## Screenshots
 
-### Main Dashboard
-Overview of company info, account balances, and all pending changes with their status.
+### Review Queue Dashboard
+Tabbed review interface featuring the environment badge (`DEMO ENV` / `LIVE PRODUCTION`), clickable stats (changes and changesets), status filter pills, and scannable changeset cards with method badges, totals, and audit metadata.
 
-![Main Dashboard](screenshot.png)
+![Review Queue Dashboard](screenshot.png)
 
 ### Pending Changeset Review
-Detailed view of journal entries awaiting approval, showing account codes, names, and debit/credit amounts.
+Expanded changeset view showing double-entry journal tables with account codes, names, right-aligned tabular debit/credit columns, balance validation, and exact API request previews before approval.
 
-![Pending Changeset](screenshot-changeset.png)
+![Pending Changeset Review](screenshot-changeset.png)
+
+### Chart of Accounts & Opening Balances
+Period balance explorer with quick presets, instant search, account-class filters, expandable account dimensions, trial-balance verification, and local opening balances management.
+
+![Chart of Accounts & Opening Balances](screenshot-accounts.png)
 
 ## Quick Start
 
@@ -109,12 +115,13 @@ AI Agent/Client → Proxy → [If GET] → e-Financials API
 
 ### For Humans (Web UI)
 
-Open http://localhost:3000/review to:
-- See all pending changes with journal entry visualization
-- Approve or reject individual changes
-- Approve or reject entire changesets
-- Delete individual changesets or bulk-delete filtered changesets
-- View executed changes and their results
+Open http://localhost:3000/review (or a direct `/review/<id>` link) to:
+- Review pending changesets with HTTP method badges, monetary totals, and unbalanced-journal warnings
+- Inspect double-entry journal tables (supporting both simplified `transactions` and native `postings`) alongside the exact API request preview
+- Approve or reject individual changes or entire changesets with confirmation summaries and optional rejection reasons
+- Move pending changes between changesets, or delete/clear filtered changesets
+- Explore Chart of Accounts balances by period, search/filter by account class, expand dimensions, and manage or auto-detect local opening balances
+- View company details and copy bank IBANs, or configure `PROXY_AUTH_TOKEN` directly from the header when write protection is enabled
 
 ### For AI Agents (MCP Server)
 
@@ -241,22 +248,23 @@ curl -X POST http://localhost:3000/proxy/v1/journals \
 
 ### Management API
 
+- `GET /api/status` - Server environment (`demo` / `production`), API base URL, auth-token requirement, and credential status (no secrets)
 - `GET /api/changes` - List all changes (optional `?status=pending|approved|rejected`)
 - `GET /api/changes/:id` - Get specific change
-- `POST /api/changes/:id/approve` - Approve and execute
-- `POST /api/changes/:id/reject` - Reject change
+- `POST /api/changes/:id/approve` - Approve and execute (auto-syncs parent changeset status when all child changes resolve)
+- `POST /api/changes/:id/reject` - Reject change with optional `reason` (auto-syncs parent changeset status)
 - `DELETE /api/changes/:id` - Delete a change
-- `GET /api/changesets` - List changesets (optional `?status=pending|approved|rejected`)
+- `GET /api/changesets` - List changesets with summary counts, HTTP methods, journal totals, and balance flags (optional `?status=pending|approved|rejected`)
 - `GET /api/changesets/:id` - Get changeset with changes
 - `POST /api/changesets` - Create a changeset (body: `{name, description?}`)
-- `POST /api/changesets/:id/approve` - Approve and execute all in changeset
-- `POST /api/changesets/:id/reject` - Reject all in changeset
+- `POST /api/changesets/:id/approve` - Approve and execute all pending changes in changeset
+- `POST /api/changesets/:id/reject` - Reject all pending changes in changeset
 - `POST /api/changesets/:id/changes` - Move changes into a changeset (body: `{changeIds: [...]}`)
 - `DELETE /api/changesets/:id` - Delete one changeset and its captured changes
 - `DELETE /api/changesets` - Delete all changesets (optional `?status=pending|approved|rejected`)
-- `GET /api/stats` - Get statistics
+- `GET /api/stats` - Get change and changeset counts by status
 
-### Reporting API
+### Reporting & Opening Balances API
 
 Aggregated views computed by the proxy from e-Financials data (used by the web UI):
 
@@ -264,6 +272,10 @@ Aggregated views computed by the proxy from e-Financials data (used by the web U
 - `GET /api/accounts` - Chart of accounts
 - `GET /api/account-balances?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD` - Opening/closing balances and period changes per account (optional `&accounts=1020,5140` and `&includeDimensions=true`)
 - `GET /api/account-dimensions?account=1750` - Dimension usage statistics for an account
+- `GET /api/opening-balances` - List locally stored opening balances and their sum
+- `PUT /api/opening-balances/:account` - Set a local opening balance (body: `{amount}`)
+- `DELETE /api/opening-balances/:account` - Remove a local opening balance
+- `POST /api/opening-balances/discover` - Auto-discover opening balances from e-arveldaja's hidden `INITIAL` journal (optional `{journalId, maxProbes}`)
 
 ### Journal payload behavior
 
@@ -295,7 +307,9 @@ npm run typecheck  # Run TypeScript check
 
 ```
 public/
-└── index.html            # Review web UI (single page)
+├── index.html            # Review web UI shell
+├── styles.css            # Review UI styles
+└── app.js                # Review UI client logic
 src/
 ├── index.ts              # Main Express server (CORS, auth guard, proxy routes)
 ├── mcp-server.ts         # Standalone stdio entry for the MCP server
@@ -306,16 +320,19 @@ src/
 ├── middleware/
 │   └── capture.ts        # Request interception middleware
 ├── routes/
-│   ├── api.ts            # Change management API
+│   ├── api.ts            # Change management & server status API
 │   ├── changesets.ts     # Changeset management API
-│   ├── company.ts        # Company info and balance aggregation
+│   ├── company.ts        # Company info, balances, and opening balances API
 │   └── mcp.ts            # MCP over Streamable HTTP (/mcp)
 ├── types/
 │   └── index.ts          # Shared TypeScript types
 └── utils/
     ├── auth.ts           # HMAC-SHA-384 signing
+    ├── env.ts            # Environment loading
     ├── executor.ts       # Forward reads, execute approved changes
-    └── locks.ts          # In-process locks against double approval
+    ├── journals.ts       # Cached journal fetching
+    ├── locks.ts          # In-process locks against double approval
+    └── openingBalances.ts # INITIAL journal discovery & opening balance helpers
 ```
 
 ## Security

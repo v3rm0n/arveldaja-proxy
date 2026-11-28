@@ -178,7 +178,9 @@ Optional hardening env vars (see `.env.example`):
 
 ```
 public/
-└── index.html            # Review web UI (single page)
+├── index.html            # Review web UI shell
+├── styles.css            # Review UI styles
+└── app.js                # Review UI client logic
 src/
 ├── index.ts              # Main Express server (CORS, auth guard, proxy routes)
 ├── mcp-server.ts         # Standalone stdio entry for the MCP server
@@ -189,16 +191,19 @@ src/
 ├── middleware/
 │   └── capture.ts        # Request interception
 ├── routes/
-│   ├── api.ts            # Change management API
+│   ├── api.ts            # Change management & server status API
 │   ├── changesets.ts     # Changeset management API
-│   ├── company.ts        # Company info and balance aggregation
+│   ├── company.ts        # Company info, balances, and opening balances API
 │   └── mcp.ts            # MCP over Streamable HTTP (/mcp)
 ├── types/
 │   └── index.ts          # Shared TypeScript types
 └── utils/
     ├── auth.ts           # HMAC-SHA-384 signing
+    ├── env.ts            # Environment loading
     ├── executor.ts       # Forward reads, execute approved changes
-    └── locks.ts          # In-process locks against double approval
+    ├── journals.ts       # Cached journal fetching
+    ├── locks.ts          # In-process locks against double approval
+    └── openingBalances.ts # INITIAL journal discovery & opening balance helpers
 ```
 
 ## Working on the Codebase

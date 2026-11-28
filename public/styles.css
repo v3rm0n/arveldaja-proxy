@@ -1321,6 +1321,7 @@ summary:focus-visible {
     background: var(--surface);
     color: var(--text);
     font-size: 13px;
+    min-width: 215px;
 }
 
 .ob-status {
