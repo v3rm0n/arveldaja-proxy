@@ -75,6 +75,8 @@
         modal: null, // { type, payload, submitting, previousFocus }
         deepLinkId: null,
         deepLinkHandled: false,
+        changesetsRequestSeq: 0,
+        lastRenderedQueueKey: null,
     };
 
     // -------------------------------------------------------------------------
@@ -480,7 +482,19 @@
         }
     }
 
+    function computeQueueRenderKey() {
+        const expanded = Array.from(state.expandedChangesets).sort();
+        const expandedDetails = expanded.map(id => [id, state.changesetDetailsCache.get(id) || null]);
+        return JSON.stringify({
+            filter: state.filter,
+            changesets: state.changesets,
+            expanded,
+            expandedDetails,
+        });
+    }
+
     async function loadChangesets({ silent = false } = {}) {
+        const reqSeq = ++state.changesetsRequestSeq;
         const loadingEl = document.getElementById('queue-loading');
         const listEl = document.getElementById('changesets-list');
         const emptyEl = document.getElementById('queue-empty');
@@ -495,6 +509,7 @@
 
         try {
             await loadStats();
+            if (reqSeq !== state.changesetsRequestSeq) return;
 
             // Smart initial default: if user hasn't explicitly picked a filter and there
             // are no pending changesets (but historical ones exist), show All so the
@@ -507,6 +522,7 @@
                 ? '/api/changesets'
                 : `/api/changesets?status=${encodeURIComponent(state.filter)}`;
             const { res, data } = await apiFetch(url);
+            if (reqSeq !== state.changesetsRequestSeq) return;
             if (!res.ok || !data || !data.success) {
                 throw new Error(data?.error || 'Failed to load changesets');
             }
@@ -528,11 +544,16 @@
                 await Promise.all(
                     Array.from(state.expandedChangesets).map(id => fetchChangesetDetails(id))
                 );
+                if (reqSeq !== state.changesetsRequestSeq) return;
             }
 
             loadingEl.classList.add('hidden');
             updateFilterUI();
-            renderChangesets();
+            const nextKey = computeQueueRenderKey();
+            if (!silent || nextKey !== state.lastRenderedQueueKey) {
+                renderChangesets();
+                state.lastRenderedQueueKey = nextKey;
+            }
             document.getElementById('last-updated').textContent = `Updated ${formatTimeNow()}`;
 
             // Handle /review/:id deep link once
@@ -541,6 +562,7 @@
                 await handleDeepLink(state.deepLinkId);
             }
         } catch (err) {
+            if (reqSeq !== state.changesetsRequestSeq) return;
             loadingEl.classList.add('hidden');
             errorEl.textContent = err.message || 'Failed to load changesets';
             errorEl.classList.remove('hidden');
@@ -589,9 +611,24 @@
             return;
         }
 
+        // Preserve open <details> previews across re-renders
+        const openDetailKeys = new Set();
+        listEl.querySelectorAll('details[data-details-key][open]').forEach(el => {
+            openDetailKeys.add(el.dataset.detailsKey);
+        });
+
         emptyEl.classList.add('hidden');
         listEl.classList.remove('hidden');
         listEl.innerHTML = state.changesets.map(cs => renderChangesetCard(cs)).join('');
+
+        if (openDetailKeys.size > 0) {
+            listEl.querySelectorAll('details[data-details-key]').forEach(el => {
+                if (openDetailKeys.has(el.dataset.detailsKey)) {
+                    el.open = true;
+                }
+            });
+        }
+        state.lastRenderedQueueKey = computeQueueRenderKey();
     }
 
     function renderMethodPills(methodCounts) {
@@ -700,7 +737,7 @@
         let auditPanelHtml = '';
         if (!isPending) {
             if (responseObj) {
-                auditPanelHtml += renderApiResponse(responseObj);
+                auditPanelHtml += renderApiResponse(responseObj, change.id);
             }
             if (change.rejectionReason) {
                 auditPanelHtml += renderRejectionBox(change.rejectionReason, change.resolvedBy, change.resolvedAt);
@@ -732,7 +769,7 @@
 
                 <div class="change-card-body">
                     ${isJournal ? renderJournalEntry(bodyObj) : (bodyObj ? renderJsonPayload(bodyObj) : renderBodylessNotice(method, apiPath))}
-                    ${isPending ? renderApiRequestPreview(method, apiPath + queryStr, bodyObj, isJournal) : ''}
+                    ${isPending ? renderApiRequestPreview(method, apiPath + queryStr, bodyObj, isJournal, change.id) : ''}
                     ${auditPanelHtml}
                 </div>
 
@@ -844,7 +881,7 @@
         `;
     }
 
-    function renderApiRequestPreview(method, apiPathWithQuery, bodyObj, isJournal) {
+    function renderApiRequestPreview(method, apiPathWithQuery, bodyObj, isJournal, changeId) {
         const transformed = isJournal && bodyObj ? transformJournalBody(bodyObj) : bodyObj;
         const jsonString = transformed ? JSON.stringify(transformed, null, 2) : null;
 
@@ -859,7 +896,7 @@
                     <span>${escapeHtml(apiPathWithQuery)}</span>
                 </div>
                 ${jsonString ? `
-                    <details class="code-details">
+                    <details class="code-details" data-details-key="req-${escapeAttr(changeId || '')}">
                         <summary>View exact request body sent to e-Financials</summary>
                         <pre class="code-pre">${escapeHtml(jsonString)}</pre>
                     </details>
@@ -868,7 +905,7 @@
         `;
     }
 
-    function renderApiResponse(response) {
+    function renderApiResponse(response, changeId) {
         const parts = [];
         if (response.id !== undefined) parts.push(`<span><strong>Created ID:</strong> ${escapeHtml(response.id)}</span>`);
         if (response.no !== undefined) parts.push(`<span><strong>Journal No:</strong> ${escapeHtml(response.no)}</span>`);
@@ -880,7 +917,7 @@
                     <span class="detail-box-title">Execution Receipt</span>
                 </div>
                 ${parts.length > 0 ? `<div class="response-kv">${parts.join('')}</div>` : ''}
-                <details class="code-details">
+                <details class="code-details" data-details-key="res-${escapeAttr(changeId || '')}">
                     <summary>View full API response</summary>
                     <pre class="code-pre">${escapeHtml(JSON.stringify(response, null, 2))}</pre>
                 </details>
@@ -1220,10 +1257,14 @@
                         const failed = data.results.filter(r => !r.success);
                         const ok = data.results.length - failed.length;
                         showToast(
-                            `${ok} succeeded, ${failed.length} failed. Expand the changeset to see error details.`,
+                            `${ok} succeeded, ${failed.length} failed. Error details are expanded below.`,
                             'warning',
                             8000
                         );
+                        if (state.filter === 'pending') {
+                            state.filter = 'rejected';
+                            state.userPickedFilter = true;
+                        }
                         state.expandedChangesets.add(changesetId);
                     } else if (!res.ok || !data?.success) {
                         throw new Error(data?.error || data?.message || 'Failed to approve changeset');
@@ -2191,9 +2232,12 @@
 
         await loadChangesets();
 
-        // Silent background polling every 30s — pauses when modal is open or tab hidden
+        // Silent background polling every 30s — pauses when modal is open, tab hidden,
+        // or the reviewer is selecting text inside the queue.
         setInterval(() => {
             if (document.hidden || state.modal || state.activeTab !== 'review') return;
+            const sel = window.getSelection?.()?.toString();
+            if (sel && sel.trim().length > 0) return;
             loadChangesets({ silent: true });
         }, 30000);
     }
