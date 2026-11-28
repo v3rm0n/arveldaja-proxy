@@ -90,11 +90,15 @@ Create a named changeset, then pass its ID as `changesetId` to `propose_change` 
 
 ### 4. list_pending_changes - Check Status and Outcomes
 
-Defaults to changes awaiting human approval. Accepts optional `changesetId` and `status` filters; with `status: "approved"` or `"rejected"` the results include the execution `response` or the rejection/execution `error`, so you can see why a change was rejected or what the API returned.
+Defaults to changes awaiting human approval. Accepts optional `changesetId` and `status` (`pending`, `approved`, `rejected`, `failed`) filters; resolved changes include `response`, `error`, and `rejectionReason`, so you can see why a human rejected a change or what the API returned.
 
 ### 5. list_changesets / get_changeset_details - Review Groupings
 
-Changesets group related changes together. Use these to see the overall state. `list_changesets` accepts an optional `status` filter (`pending`, `approved`, `rejected`). `get_changeset_details` includes each change's `response`/`error` once resolved.
+Changesets group related changes together. Use these to see the overall state. `list_changesets` accepts an optional `status` filter (`pending`, `approved`, `rejected`, `failed`). `get_changeset_details` includes each change's `response`, `error`, and `rejectionReason` once resolved.
+
+### 5b. get_company_info / get_account_balances / get_account_dimensions - Computed Reports
+
+Read-only reporting tools that reuse the proxy's cached journal pagination and local opening balances — prefer `get_account_balances` over manually paginating `/journals` via `query_api`.
 
 ### 6. get_opening_balances / set_opening_balances / discover_opening_balances - Local Opening Balances
 
@@ -211,11 +215,12 @@ src/
 ```bash
 npm run dev        # Run with hot reload (tsx watch)
 npm run build      # Compile TypeScript
-npm run lint       # ESLint
+npm run lint       # ESLint (src, tests, public/app.js)
 npm run typecheck  # tsc --noEmit
+npm test           # Run node:test suite
 ```
 
-There is no test suite; CI validates PRs with `lint`, `typecheck`, and `build` — run those before claiming a change works. Note that Express 5 route syntax is used (named wildcards like `/proxy/*splat`, brace groups like `/review{/:id}`).
+CI validates PRs with `lint`, `typecheck`, `test`, and `build` — run those before claiming a change works. Note that Express 5 route syntax is used (named wildcards like `/proxy/*splat`, brace groups like `/review{/:id}`).
 
 ## When Helping Users
 
