@@ -8,6 +8,16 @@ export interface Changeset {
   resolvedBy: string | null;
 }
 
+export interface ChangesetSummary extends Changeset {
+  changesCount: number;
+  pendingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+  methodCounts: Record<string, number>;
+  totalAmount: number | null;
+  hasUnbalanced: boolean;
+}
+
 export interface PendingChange {
   id: string;
   changesetId?: string;
@@ -23,6 +33,7 @@ export interface PendingChange {
   resolvedBy: string | null;
   response: string | null;
   error: string | null;
+  rejectionReason?: string | null;
 }
 
 export interface JournalEntry {

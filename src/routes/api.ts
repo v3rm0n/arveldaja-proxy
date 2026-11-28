@@ -1,10 +1,36 @@
 import { Router } from 'express';
-import { getPendingChanges, getPendingChangeById, updatePendingChangeStatus, deletePendingChange } from '../db';
+import {
+  getPendingChanges,
+  getPendingChangeById,
+  updatePendingChangeStatus,
+  deletePendingChange,
+  getChangesets,
+  syncChangesetStatus,
+} from '../db';
 import { executeChange } from '../utils/executor';
 import { invalidateJournalsCache } from '../utils/journals';
 import { tryAcquire, release } from '../utils/locks';
 
 const router = Router();
+const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
+
+// Server environment and configuration status (no secrets exposed)
+router.get('/status', (_req, res) => {
+  const apiBaseUrl = process.env.API_BASE_URL || DEFAULT_BASE_URL;
+  const environment = /demo/i.test(apiBaseUrl) ? 'demo' : 'production';
+  const authRequired = Boolean(process.env.PROXY_AUTH_TOKEN);
+  const credentialsConfigured = Boolean(
+    process.env.API_KEY_ID && process.env.API_KEY_PUBLIC && process.env.API_KEY_PASSWORD
+  );
+
+  res.json({
+    success: true,
+    environment,
+    apiBaseUrl,
+    authRequired,
+    credentialsConfigured,
+  });
+});
 
 // List all pending changes
 router.get('/changes', async (req, res) => {
@@ -44,31 +70,36 @@ router.post('/changes/:id/approve', async (req, res) => {
     });
   }
 
+  let loadedChange: Awaited<ReturnType<typeof getPendingChangeById>> = null;
   try {
-    const change = await getPendingChangeById(req.params.id);
-    if (!change) {
+    loadedChange = await getPendingChangeById(req.params.id);
+    if (!loadedChange) {
       return res.status(404).json({ success: false, error: 'Change not found' });
     }
 
-    if (change.status !== 'pending') {
+    if (loadedChange.status !== 'pending') {
       return res.status(400).json({
         success: false,
-        error: `Change is already ${change.status}`
+        error: `Change is already ${loadedChange.status}`
       });
     }
 
-    const resolvedBy = req.body.resolvedBy || 'system';
+    const resolvedBy = req.body.resolvedBy || 'reviewer';
 
     // Execute the change
-    const result = await executeChange(change);
+    const result = await executeChange(loadedChange);
 
     // Update status
     await updatePendingChangeStatus(
-      change.id,
+      loadedChange.id,
       'approved',
       resolvedBy,
       JSON.stringify(result)
     );
+
+    const changesetStatus = loadedChange.changesetId
+      ? await syncChangesetStatus(loadedChange.changesetId, resolvedBy)
+      : null;
 
     // A write may have created new journals; refresh cached balances next read.
     invalidateJournalsCache();
@@ -77,18 +108,24 @@ router.post('/changes/:id/approve', async (req, res) => {
       success: true,
       message: 'Change approved and executed',
       result,
+      changesetStatus,
     });
   } catch (error) {
     console.error('Error approving change:', error);
 
-    // Update status with error
+    const resolvedBy = req.body.resolvedBy || 'reviewer';
+    // Update status with execution error
     await updatePendingChangeStatus(
       req.params.id,
       'rejected',
-      req.body.resolvedBy || 'system',
+      resolvedBy,
       undefined,
       error instanceof Error ? error.message : 'Unknown error'
     );
+
+    if (loadedChange?.changesetId) {
+      await syncChangesetStatus(loadedChange.changesetId, resolvedBy);
+    }
 
     res.status(500).json({
       success: false,
@@ -115,20 +152,28 @@ router.post('/changes/:id/reject', async (req, res) => {
       });
     }
     
-    const resolvedBy = req.body.resolvedBy || 'system';
-    const reason = req.body.reason;
+    const resolvedBy = req.body.resolvedBy || 'reviewer';
+    const reason = typeof req.body.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : undefined;
     
     await updatePendingChangeStatus(
       change.id,
       'rejected',
       resolvedBy,
       undefined,
+      undefined,
       reason
     );
+
+    const changesetStatus = change.changesetId
+      ? await syncChangesetStatus(change.changesetId, resolvedBy)
+      : null;
     
     res.json({ 
       success: true, 
       message: 'Change rejected',
+      changesetStatus,
     });
   } catch (error) {
     console.error('Error rejecting change:', error);
@@ -150,9 +195,16 @@ router.delete('/changes/:id', async (req, res) => {
 // Get statistics
 router.get('/stats', async (req, res) => {
   try {
-    const pending = await getPendingChanges('pending');
-    const approved = await getPendingChanges('approved');
-    const rejected = await getPendingChanges('rejected');
+    const [pending, approved, rejected, changesets] = await Promise.all([
+      getPendingChanges('pending'),
+      getPendingChanges('approved'),
+      getPendingChanges('rejected'),
+      getChangesets(),
+    ]);
+
+    const csPending = changesets.filter(c => c.status === 'pending').length;
+    const csApproved = changesets.filter(c => c.status === 'approved').length;
+    const csRejected = changesets.filter(c => c.status === 'rejected').length;
     
     res.json({
       success: true,
@@ -161,6 +213,12 @@ router.get('/stats', async (req, res) => {
         approved: approved.length,
         rejected: rejected.length,
         total: pending.length + approved.length + rejected.length,
+      },
+      changesets: {
+        pending: csPending,
+        approved: csApproved,
+        rejected: csRejected,
+        total: changesets.length,
       },
     });
   } catch (error) {

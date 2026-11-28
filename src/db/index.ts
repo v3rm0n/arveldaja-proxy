@@ -1,6 +1,6 @@
 import sqlite3 from 'sqlite3';
 import path from 'path';
-import { PendingChange, Changeset, OpeningBalance } from '../types';
+import { PendingChange, Changeset, ChangesetSummary, OpeningBalance } from '../types';
 
 // The Express server and the MCP server are separate processes that must share
 // this database. Resolve the path relative to the package root (not the cwd):
@@ -11,6 +11,51 @@ import { PendingChange, Changeset, OpeningBalance } from '../types';
 const DB_PATH = process.env.DB_PATH || path.resolve(__dirname, '..', '..', 'pending_changes.db');
 
 let db: sqlite3.Database | null = null;
+
+function summarizeJournalBody(body: string | null): { debitTotal: number; balanced: boolean } | null {
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body);
+    let debit = 0;
+    let credit = 0;
+    let hasEntries = false;
+
+    if (Array.isArray(parsed.transactions) && parsed.transactions.length > 0) {
+      for (const tx of parsed.transactions) {
+        const amt = parseFloat(String(tx.amount ?? 0)) || 0;
+        if (tx.debit_account) {
+          debit += amt;
+          hasEntries = true;
+        }
+        if (tx.credit_account) {
+          credit += amt;
+          hasEntries = true;
+        }
+      }
+    } else if (Array.isArray(parsed.postings) && parsed.postings.length > 0) {
+      for (const p of parsed.postings) {
+        if (p.is_deleted) continue;
+        const amt = parseFloat(String(p.amount ?? 0)) || 0;
+        const type = String(p.type || '').toUpperCase();
+        if (type === 'D') {
+          debit += amt;
+          hasEntries = true;
+        } else if (type === 'C') {
+          credit += amt;
+          hasEntries = true;
+        }
+      }
+    }
+
+    if (!hasEntries) return null;
+    return {
+      debitTotal: Math.round(debit * 100) / 100,
+      balanced: Math.abs(debit - credit) < 0.01,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function initDatabase(): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -59,6 +104,7 @@ export async function initDatabase(): Promise<void> {
           resolved_by TEXT,
           response TEXT,
           error TEXT,
+          rejection_reason TEXT,
           FOREIGN KEY (changeset_id) REFERENCES changesets(id) ON DELETE CASCADE
         );
 
@@ -75,10 +121,17 @@ export async function initDatabase(): Promise<void> {
       `, (err) => {
           if (err) {
             reject(err);
-          } else {
+            return;
+          }
+          // Safe migration for existing databases that predate rejection_reason
+          db!.run('ALTER TABLE pending_changes ADD COLUMN rejection_reason TEXT', (alterErr) => {
+            if (alterErr && !alterErr.message.includes('duplicate column name')) {
+              reject(alterErr);
+              return;
+            }
             console.log('Database initialized with changesets');
             resolve();
-          }
+          });
         });
       });
     });
@@ -114,43 +167,101 @@ export async function createChangeset(changeset: Changeset): Promise<void> {
   });
 }
 
-export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'): Promise<(Changeset & { changesCount: number })[]> {
+export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'): Promise<ChangesetSummary[]> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
       return;
     }
-    
-    let query = `
-      SELECT c.*, COUNT(pc.id) as changes_count 
-      FROM changesets c
-      LEFT JOIN pending_changes pc ON c.id = pc.changeset_id
-    `;
+
+    let query = 'SELECT * FROM changesets';
     const params: string[] = [];
-    
+
     if (status) {
-      query += ' WHERE c.status = ?';
+      query += ' WHERE status = ?';
       params.push(status);
     }
-    
-    query += ' GROUP BY c.id ORDER BY c.created_at DESC';
-    
-    db.all(query, params, (err, rows: any[]) => {
+
+    query += ' ORDER BY created_at DESC';
+
+    db.all(query, params, (err, csRows: any[]) => {
       if (err) {
         reject(err);
         return;
       }
-      
-      resolve(rows.map(row => ({
-        id: row.id,
-        name: row.name,
-        description: row.description,
-        status: row.status,
-        createdAt: row.created_at,
-        resolvedAt: row.resolved_at,
-        resolvedBy: row.resolved_by,
-        changesCount: row.changes_count || 0,
-      })));
+
+      if (csRows.length === 0) {
+        resolve([]);
+        return;
+      }
+
+      const ids = csRows.map(r => r.id);
+      const placeholders = ids.map(() => '?').join(',');
+
+      db!.all(
+        `SELECT changeset_id, method, path, status, body FROM pending_changes WHERE changeset_id IN (${placeholders})`,
+        ids,
+        (pcErr, pcRows: any[]) => {
+          if (pcErr) {
+            reject(pcErr);
+            return;
+          }
+
+          const byChangeset = new Map<string, any[]>();
+          for (const pc of pcRows) {
+            const list = byChangeset.get(pc.changeset_id) || [];
+            list.push(pc);
+            byChangeset.set(pc.changeset_id, list);
+          }
+
+          resolve(
+            csRows.map(row => {
+              const changes = byChangeset.get(row.id) || [];
+              const methodCounts: Record<string, number> = {};
+              let pendingCount = 0;
+              let approvedCount = 0;
+              let rejectedCount = 0;
+              let journalSum = 0;
+              let hasJournalAmount = false;
+              let hasUnbalanced = false;
+
+              for (const ch of changes) {
+                const m = String(ch.method || 'POST').toUpperCase();
+                methodCounts[m] = (methodCounts[m] || 0) + 1;
+                if (ch.status === 'pending') pendingCount++;
+                else if (ch.status === 'approved') approvedCount++;
+                else if (ch.status === 'rejected') rejectedCount++;
+
+                if (String(ch.path || '').includes('/journals')) {
+                  const summary = summarizeJournalBody(ch.body);
+                  if (summary) {
+                    journalSum += summary.debitTotal;
+                    hasJournalAmount = true;
+                    if (!summary.balanced) hasUnbalanced = true;
+                  }
+                }
+              }
+
+              return {
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                status: row.status,
+                createdAt: row.created_at,
+                resolvedAt: row.resolved_at,
+                resolvedBy: row.resolved_by,
+                changesCount: changes.length,
+                pendingCount,
+                approvedCount,
+                rejectedCount,
+                methodCounts,
+                totalAmount: hasJournalAmount ? Math.round(journalSum * 100) / 100 : null,
+                hasUnbalanced,
+              };
+            })
+          );
+        }
+      );
     });
   });
 }
@@ -235,6 +346,7 @@ export async function getChangesetWithChanges(id: string): Promise<{ changeset: 
           resolvedBy: row.resolved_by,
           response: row.response,
           error: row.error,
+          rejectionReason: row.rejection_reason ?? null,
         }));
         
         resolve({ changeset, changes });
@@ -265,6 +377,29 @@ export async function updateChangesetStatus(
       }
     );
   });
+}
+
+export async function syncChangesetStatus(
+  changesetId: string,
+  resolvedBy: string
+): Promise<'pending' | 'approved' | 'rejected' | null> {
+  const result = await getChangesetWithChanges(changesetId);
+  if (!result) return null;
+
+  const { changeset, changes } = result;
+  if (changeset.status !== 'pending' || changes.length === 0) {
+    return changeset.status;
+  }
+
+  const hasPending = changes.some(c => c.status === 'pending');
+  if (hasPending) {
+    return 'pending';
+  }
+
+  const allApproved = changes.every(c => c.status === 'approved');
+  const nextStatus: 'approved' | 'rejected' = allApproved ? 'approved' : 'rejected';
+  await updateChangesetStatus(changesetId, nextStatus, resolvedBy);
+  return nextStatus;
 }
 
 // Change operations
@@ -351,6 +486,7 @@ export async function getPendingChanges(status?: 'pending' | 'approved' | 'rejec
         resolvedBy: row.resolved_by,
         response: row.response,
         error: row.error,
+        rejectionReason: row.rejection_reason ?? null,
       })));
     });
   });
@@ -389,6 +525,7 @@ export async function getPendingChangeById(id: string): Promise<PendingChange | 
         resolvedBy: row.resolved_by,
         response: row.response,
         error: row.error,
+        rejectionReason: row.rejection_reason ?? null,
       });
     });
   });
@@ -399,7 +536,8 @@ export async function updatePendingChangeStatus(
   status: 'approved' | 'rejected',
   resolvedBy: string,
   response?: string,
-  error?: string
+  error?: string,
+  rejectionReason?: string
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!db) {
@@ -409,9 +547,17 @@ export async function updatePendingChangeStatus(
     
     db.run(
       `UPDATE pending_changes 
-       SET status = ?, resolved_at = ?, resolved_by = ?, response = ?, error = ?
+       SET status = ?, resolved_at = ?, resolved_by = ?, response = ?, error = ?, rejection_reason = ?
        WHERE id = ?`,
-      [status, new Date().toISOString(), resolvedBy, response || null, error || null, id],
+      [
+        status,
+        new Date().toISOString(),
+        resolvedBy,
+        response || null,
+        error || null,
+        rejectionReason || null,
+        id,
+      ],
       (err) => {
         if (err) reject(err);
         else resolve();

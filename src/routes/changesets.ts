@@ -101,14 +101,21 @@ router.post('/changesets/:id/approve', async (req, res) => {
       });
     }
 
-    const resolvedBy = req.body.resolvedBy || 'system';
+    const resolvedBy = req.body.resolvedBy || 'reviewer';
+    const pendingChanges = changes.filter(c => c.status === 'pending');
+
+    if (pendingChanges.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Changeset has no pending changes to approve',
+      });
+    }
+
     const results: { changeId: string; success: boolean; error?: string }[] = [];
     let hasErrors = false;
 
     // Execute all pending changes
-    for (const change of changes) {
-      if (change.status !== 'pending') continue;
-
+    for (const change of pendingChanges) {
       try {
         const execResult = await executeChange(change);
         await updatePendingChangeStatus(
@@ -140,9 +147,20 @@ router.post('/changesets/:id/approve', async (req, res) => {
     // balance views reflect the change immediately.
     invalidateJournalsCache();
 
+    const failed = results.filter(r => !r.success);
+    const succeeded = results.length - failed.length;
     res.json({
       success: !hasErrors,
-      message: hasErrors ? 'Some changes failed' : 'All changes approved and executed',
+      message: hasErrors
+        ? `${succeeded} of ${results.length} changes succeeded; ${failed.length} failed`
+        : 'All changes approved and executed',
+      ...(hasErrors
+        ? {
+            error: failed
+              .map(f => `${f.changeId.slice(0, 8)}: ${f.error || 'Unknown error'}`)
+              .join('; '),
+          }
+        : {}),
       changesetId: changeset.id,
       results,
     });
@@ -175,8 +193,10 @@ router.post('/changesets/:id/reject', async (req, res) => {
       });
     }
     
-    const resolvedBy = req.body.resolvedBy || 'system';
-    const reason = req.body.reason;
+    const resolvedBy = req.body.resolvedBy || 'reviewer';
+    const reason = typeof req.body.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim()
+      : 'Changeset rejected';
     
     // Reject all pending changes
     for (const change of changes) {
@@ -186,7 +206,8 @@ router.post('/changesets/:id/reject', async (req, res) => {
           'rejected',
           resolvedBy,
           undefined,
-          reason || 'Changeset rejected'
+          undefined,
+          reason
         );
       }
     }
