@@ -1,6 +1,7 @@
 import sqlite3 from 'sqlite3';
 import path from 'path';
-import { PendingChange, Changeset, ChangesetSummary, OpeningBalance } from '../types';
+import { ChangeStatus, PendingChange, Changeset, ChangesetSummary, OpeningBalance } from '../types';
+import { getCurrentApiBaseUrl } from '../utils/env';
 
 // The Express server and the MCP server are separate processes that must share
 // this database. Resolve the path relative to the package root (not the cwd):
@@ -57,9 +58,88 @@ function summarizeJournalBody(body: string | null): { debitTotal: number; balanc
   }
 }
 
-export async function initDatabase(): Promise<void> {
+function mapPendingChangeRow(row: any): PendingChange {
+  return {
+    id: row.id,
+    changesetId: row.changeset_id,
+    method: row.method,
+    path: row.path,
+    originalUrl: row.original_url,
+    headers: JSON.parse(row.headers),
+    body: row.body,
+    query: JSON.parse(row.query),
+    status: row.status,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+    resolvedBy: row.resolved_by,
+    response: row.response,
+    error: row.error,
+    rejectionReason: row.rejection_reason ?? null,
+    apiBaseUrl: row.api_base_url ?? null,
+  };
+}
+
+function runSql(sql: string, params: unknown[] = []): Promise<void> {
   return new Promise((resolve, reject) => {
-    db = new sqlite3.Database(DB_PATH, (err) => {
+    if (!db) return reject(new Error('Database not initialized'));
+    db.run(sql, params, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function allSql<T = any>(sql: string, params: unknown[] = []): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database not initialized'));
+    db.all(sql, params, (err, rows: T[]) => (err ? reject(err) : resolve(rows)));
+  });
+}
+
+async function runMigrations(): Promise<void> {
+  // Safe migration: pending_changes.rejection_reason & pending_changes.api_base_url
+  const pcCols = await allSql<{ name: string }>('PRAGMA table_info(pending_changes)');
+  const pcColNames = new Set(pcCols.map((c) => c.name));
+  if (!pcColNames.has('rejection_reason')) {
+    await runSql('ALTER TABLE pending_changes ADD COLUMN rejection_reason TEXT');
+  }
+  if (!pcColNames.has('api_base_url')) {
+    await runSql('ALTER TABLE pending_changes ADD COLUMN api_base_url TEXT');
+  }
+
+  // Safe migration: scope opening_balances by api_base_url so demo and production
+  // opening balances do not collide in the same database file.
+  const obCols = await allSql<{ name: string }>('PRAGMA table_info(opening_balances)');
+  const obColNames = new Set(obCols.map((c) => c.name));
+  if (obCols.length > 0 && !obColNames.has('api_base_url')) {
+    const currentUrl = getCurrentApiBaseUrl();
+    await runSql('BEGIN IMMEDIATE');
+    try {
+      await runSql('ALTER TABLE opening_balances RENAME TO opening_balances_legacy');
+      await runSql(`
+        CREATE TABLE opening_balances (
+          api_base_url TEXT NOT NULL,
+          account TEXT NOT NULL,
+          amount REAL NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (api_base_url, account)
+        )
+      `);
+      await runSql(
+        `INSERT INTO opening_balances (api_base_url, account, amount, updated_at)
+         SELECT ?, account, amount, updated_at FROM opening_balances_legacy`,
+        [currentUrl]
+      );
+      await runSql('DROP TABLE opening_balances_legacy');
+      await runSql('COMMIT');
+    } catch (err) {
+      await runSql('ROLLBACK').catch(() => {});
+      throw err;
+    }
+  }
+}
+
+export async function initDatabase(dbPathOverride?: string): Promise<void> {
+  const targetPath = dbPathOverride || process.env.DB_PATH || DB_PATH;
+  return new Promise((resolve, reject) => {
+    db = new sqlite3.Database(targetPath, (err) => {
       if (err) {
         reject(err);
         return;
@@ -105,33 +185,33 @@ export async function initDatabase(): Promise<void> {
           response TEXT,
           error TEXT,
           rejection_reason TEXT,
+          api_base_url TEXT,
           FOREIGN KEY (changeset_id) REFERENCES changesets(id) ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS opening_balances (
-          account TEXT PRIMARY KEY,
+          api_base_url TEXT NOT NULL,
+          account TEXT NOT NULL,
           amount REAL NOT NULL,
-          updated_at TEXT NOT NULL
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (api_base_url, account)
         );
 
         CREATE INDEX IF NOT EXISTS idx_status ON pending_changes(status);
         CREATE INDEX IF NOT EXISTS idx_created_at ON pending_changes(created_at);
         CREATE INDEX IF NOT EXISTS idx_changeset_id ON pending_changes(changeset_id);
         CREATE INDEX IF NOT EXISTS idx_changeset_status ON changesets(status);
-      `, (err) => {
-          if (err) {
-            reject(err);
+      `, (execErr) => {
+          if (execErr) {
+            reject(execErr);
             return;
           }
-          // Safe migration for existing databases that predate rejection_reason
-          db!.run('ALTER TABLE pending_changes ADD COLUMN rejection_reason TEXT', (alterErr) => {
-            if (alterErr && !alterErr.message.includes('duplicate column name')) {
-              reject(alterErr);
-              return;
-            }
-            console.log('Database initialized with changesets');
-            resolve();
-          });
+          runMigrations()
+            .then(() => {
+              console.log('Database initialized with changesets');
+              resolve();
+            })
+            .catch(reject);
         });
       });
     });
@@ -167,7 +247,7 @@ export async function createChangeset(changeset: Changeset): Promise<void> {
   });
 }
 
-export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'): Promise<ChangesetSummary[]> {
+export async function getChangesets(status?: ChangeStatus): Promise<ChangesetSummary[]> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -221,6 +301,7 @@ export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'
               let pendingCount = 0;
               let approvedCount = 0;
               let rejectedCount = 0;
+              let failedCount = 0;
               let journalSum = 0;
               let hasJournalAmount = false;
               let hasUnbalanced = false;
@@ -231,6 +312,7 @@ export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'
                 if (ch.status === 'pending') pendingCount++;
                 else if (ch.status === 'approved') approvedCount++;
                 else if (ch.status === 'rejected') rejectedCount++;
+                else if (ch.status === 'failed') failedCount++;
 
                 if (String(ch.path || '').includes('/journals')) {
                   const summary = summarizeJournalBody(ch.body);
@@ -254,6 +336,7 @@ export async function getChangesets(status?: 'pending' | 'approved' | 'rejected'
                 pendingCount,
                 approvedCount,
                 rejectedCount,
+                failedCount,
                 methodCounts,
                 totalAmount: hasJournalAmount ? Math.round(journalSum * 100) / 100 : null,
                 hasUnbalanced,
@@ -331,23 +414,7 @@ export async function getChangesetWithChanges(id: string): Promise<{ changeset: 
           return;
         }
         
-        const changes: PendingChange[] = changeRows.map(row => ({
-          id: row.id,
-          changesetId: row.changeset_id,
-          method: row.method,
-          path: row.path,
-          originalUrl: row.original_url,
-          headers: JSON.parse(row.headers),
-          body: row.body,
-          query: JSON.parse(row.query),
-          status: row.status,
-          createdAt: row.created_at,
-          resolvedAt: row.resolved_at,
-          resolvedBy: row.resolved_by,
-          response: row.response,
-          error: row.error,
-          rejectionReason: row.rejection_reason ?? null,
-        }));
+        const changes: PendingChange[] = changeRows.map(mapPendingChangeRow);
         
         resolve({ changeset, changes });
       });
@@ -357,8 +424,8 @@ export async function getChangesetWithChanges(id: string): Promise<{ changeset: 
 
 export async function updateChangesetStatus(
   id: string,
-  status: 'approved' | 'rejected',
-  resolvedBy: string
+  status: ChangeStatus,
+  resolvedBy: string | null
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!db) {
@@ -366,11 +433,12 @@ export async function updateChangesetStatus(
       return;
     }
     
+    const resolvedAt = status === 'pending' ? null : new Date().toISOString();
     db.run(
       `UPDATE changesets 
        SET status = ?, resolved_at = ?, resolved_by = ?
        WHERE id = ?`,
-      [status, new Date().toISOString(), resolvedBy, id],
+      [status, resolvedAt, resolvedBy, id],
       (err) => {
         if (err) reject(err);
         else resolve();
@@ -382,22 +450,30 @@ export async function updateChangesetStatus(
 export async function syncChangesetStatus(
   changesetId: string,
   resolvedBy: string
-): Promise<'pending' | 'approved' | 'rejected' | null> {
+): Promise<ChangeStatus | null> {
   const result = await getChangesetWithChanges(changesetId);
   if (!result) return null;
 
   const { changeset, changes } = result;
-  if (changeset.status !== 'pending' || changes.length === 0) {
+  if (changes.length === 0) {
     return changeset.status;
   }
 
   const hasPending = changes.some(c => c.status === 'pending');
   if (hasPending) {
+    if (changeset.status !== 'pending') {
+      await updateChangesetStatus(changesetId, 'pending', null);
+    }
     return 'pending';
   }
 
+  if (changeset.status !== 'pending') {
+    return changeset.status;
+  }
+
   const allApproved = changes.every(c => c.status === 'approved');
-  const nextStatus: 'approved' | 'rejected' = allApproved ? 'approved' : 'rejected';
+  const hasFailed = changes.some(c => c.status === 'failed');
+  const nextStatus: ChangeStatus = allApproved ? 'approved' : hasFailed ? 'failed' : 'rejected';
   await updateChangesetStatus(changesetId, nextStatus, resolvedBy);
   return nextStatus;
 }
@@ -412,8 +488,8 @@ export async function createPendingChange(change: PendingChange): Promise<void> 
     
     db.run(
       `INSERT INTO pending_changes 
-       (id, changeset_id, method, path, original_url, headers, body, query, status, created_at, resolved_at, resolved_by, response, error)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, changeset_id, method, path, original_url, headers, body, query, status, created_at, resolved_at, resolved_by, response, error, api_base_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         change.id,
         change.changesetId || null,
@@ -429,6 +505,7 @@ export async function createPendingChange(change: PendingChange): Promise<void> 
         change.resolvedBy,
         change.response,
         change.error,
+        change.apiBaseUrl ?? getCurrentApiBaseUrl(),
       ],
       (err) => {
         if (err) reject(err);
@@ -438,7 +515,7 @@ export async function createPendingChange(change: PendingChange): Promise<void> 
   });
 }
 
-export async function getPendingChanges(status?: 'pending' | 'approved' | 'rejected', changesetId?: string): Promise<PendingChange[]> {
+export async function getPendingChanges(status?: ChangeStatus, changesetId?: string): Promise<PendingChange[]> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -471,23 +548,7 @@ export async function getPendingChanges(status?: 'pending' | 'approved' | 'rejec
         return;
       }
       
-      resolve(rows.map(row => ({
-        id: row.id,
-        changesetId: row.changeset_id,
-        method: row.method,
-        path: row.path,
-        originalUrl: row.original_url,
-        headers: JSON.parse(row.headers),
-        body: row.body,
-        query: JSON.parse(row.query),
-        status: row.status,
-        createdAt: row.created_at,
-        resolvedAt: row.resolved_at,
-        resolvedBy: row.resolved_by,
-        response: row.response,
-        error: row.error,
-        rejectionReason: row.rejection_reason ?? null,
-      })));
+      resolve(rows.map(mapPendingChangeRow));
     });
   });
 }
@@ -510,23 +571,7 @@ export async function getPendingChangeById(id: string): Promise<PendingChange | 
         return;
       }
       
-      resolve({
-        id: row.id,
-        changesetId: row.changeset_id,
-        method: row.method,
-        path: row.path,
-        originalUrl: row.original_url,
-        headers: JSON.parse(row.headers),
-        body: row.body,
-        query: JSON.parse(row.query),
-        status: row.status,
-        createdAt: row.created_at,
-        resolvedAt: row.resolved_at,
-        resolvedBy: row.resolved_by,
-        response: row.response,
-        error: row.error,
-        rejectionReason: row.rejection_reason ?? null,
-      });
+      resolve(mapPendingChangeRow(row));
     });
   });
 }
@@ -548,30 +593,14 @@ export async function getPendingChangesByIds(ids: string[]): Promise<PendingChan
         reject(err);
         return;
       }
-      resolve(rows.map(row => ({
-        id: row.id,
-        changesetId: row.changeset_id,
-        method: row.method,
-        path: row.path,
-        originalUrl: row.original_url,
-        headers: JSON.parse(row.headers),
-        body: row.body,
-        query: JSON.parse(row.query),
-        status: row.status,
-        createdAt: row.created_at,
-        resolvedAt: row.resolved_at,
-        resolvedBy: row.resolved_by,
-        response: row.response,
-        error: row.error,
-        rejectionReason: row.rejection_reason ?? null,
-      })));
+      resolve(rows.map(mapPendingChangeRow));
     });
   });
 }
 
 export async function updatePendingChangeStatus(
   id: string,
-  status: 'approved' | 'rejected',
+  status: 'approved' | 'rejected' | 'failed',
   resolvedBy: string,
   response?: string,
   error?: string,
@@ -596,6 +625,64 @@ export async function updatePendingChangeStatus(
         rejectionReason || null,
         id,
       ],
+      function (err) {
+        if (err) reject(err);
+        else resolve((this.changes ?? 0) > 0);
+      }
+    );
+  });
+}
+
+export async function resetFailedChangeToPending(id: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      reject(new Error('Database not initialized'));
+      return;
+    }
+    db.run(
+      `UPDATE pending_changes
+       SET status = 'pending', resolved_at = NULL, resolved_by = NULL, error = NULL
+       WHERE id = ? AND status = 'failed'`,
+      [id],
+      function (err) {
+        if (err) reject(err);
+        else resolve((this.changes ?? 0) > 0);
+      }
+    );
+  });
+}
+
+export async function updatePendingChangePayload(
+  id: string,
+  updates: { body?: string | null; path?: string; query?: Record<string, string> }
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      reject(new Error('Database not initialized'));
+      return;
+    }
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (updates.body !== undefined) {
+      sets.push('body = ?');
+      params.push(updates.body);
+    }
+    if (updates.path !== undefined) {
+      sets.push('path = ?');
+      params.push(updates.path);
+    }
+    if (updates.query !== undefined) {
+      sets.push('query = ?');
+      params.push(JSON.stringify(updates.query));
+    }
+    if (sets.length === 0) {
+      resolve(false);
+      return;
+    }
+    params.push(id);
+    db.run(
+      `UPDATE pending_changes SET ${sets.join(', ')} WHERE id = ? AND status IN ('pending', 'failed')`,
+      params,
       function (err) {
         if (err) reject(err);
         else resolve((this.changes ?? 0) > 0);
@@ -633,7 +720,7 @@ export async function deleteChangeset(id: string): Promise<boolean> {
   });
 }
 
-export async function deleteChangesets(status?: 'pending' | 'approved' | 'rejected'): Promise<number> {
+export async function deleteChangesets(status?: ChangeStatus): Promise<number> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -657,31 +744,39 @@ export async function deleteChangesets(status?: 'pending' | 'approved' | 'reject
 }
 
 // Opening balance operations. These are local proxy data (the e-Financials API
-// has no endpoint for opening balances), used to correct journal-derived
-// balance reports — see src/routes/company.ts.
-export async function getOpeningBalances(): Promise<OpeningBalance[]> {
+// has no endpoint for opening balances), scoped per API_BASE_URL so demo and
+// production balances do not mix.
+export async function getOpeningBalances(apiBaseUrl = getCurrentApiBaseUrl()): Promise<OpeningBalance[]> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
       return;
     }
 
-    db.all('SELECT * FROM opening_balances ORDER BY account ASC', (err, rows: any[]) => {
-      if (err) {
-        reject(err);
-        return;
-      }
+    db.all(
+      'SELECT * FROM opening_balances WHERE api_base_url = ? ORDER BY account ASC',
+      [apiBaseUrl],
+      (err, rows: any[]) => {
+        if (err) {
+          reject(err);
+          return;
+        }
 
-      resolve(rows.map(row => ({
-        account: row.account,
-        amount: row.amount,
-        updatedAt: row.updated_at,
-      })));
-    });
+        resolve(rows.map(row => ({
+          account: row.account,
+          amount: row.amount,
+          updatedAt: row.updated_at,
+        })));
+      }
+    );
   });
 }
 
-export async function setOpeningBalance(account: string, amount: number): Promise<void> {
+export async function setOpeningBalance(
+  account: string,
+  amount: number,
+  apiBaseUrl = getCurrentApiBaseUrl()
+): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -689,10 +784,10 @@ export async function setOpeningBalance(account: string, amount: number): Promis
     }
 
     db.run(
-      `INSERT INTO opening_balances (account, amount, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(account) DO UPDATE SET amount = excluded.amount, updated_at = excluded.updated_at`,
-      [account, amount, new Date().toISOString()],
+      `INSERT INTO opening_balances (api_base_url, account, amount, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(api_base_url, account) DO UPDATE SET amount = excluded.amount, updated_at = excluded.updated_at`,
+      [apiBaseUrl, account, amount, new Date().toISOString()],
       (err) => {
         if (err) reject(err);
         else resolve();
@@ -701,22 +796,30 @@ export async function setOpeningBalance(account: string, amount: number): Promis
   });
 }
 
-export async function deleteOpeningBalance(account: string): Promise<boolean> {
+export async function deleteOpeningBalance(
+  account: string,
+  apiBaseUrl = getCurrentApiBaseUrl()
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
       return;
     }
 
-    db.run('DELETE FROM opening_balances WHERE account = ?', account, function (err) {
-      if (err) reject(err);
-      else resolve((this.changes ?? 0) > 0);
-    });
+    db.run(
+      'DELETE FROM opening_balances WHERE api_base_url = ? AND account = ?',
+      [apiBaseUrl, account],
+      function (err) {
+        if (err) reject(err);
+        else resolve((this.changes ?? 0) > 0);
+      }
+    );
   });
 }
 
 export async function replaceOpeningBalances(
-  balances: { account: string; amount: number }[]
+  balances: { account: string; amount: number }[],
+  apiBaseUrl = getCurrentApiBaseUrl()
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!db) {
@@ -732,7 +835,7 @@ export async function replaceOpeningBalances(
           return;
         }
 
-        db!.run('DELETE FROM opening_balances', (delErr) => {
+        db!.run('DELETE FROM opening_balances WHERE api_base_url = ?', [apiBaseUrl], (delErr) => {
           if (delErr) {
             db!.run('ROLLBACK', () => reject(delErr));
             return;
@@ -744,11 +847,11 @@ export async function replaceOpeningBalances(
           }
 
           const stmt = db!.prepare(
-            'INSERT INTO opening_balances (account, amount, updated_at) VALUES (?, ?, ?)'
+            'INSERT INTO opening_balances (api_base_url, account, amount, updated_at) VALUES (?, ?, ?, ?)'
           );
           let failed = false;
           for (const b of balances) {
-            stmt.run([b.account, b.amount, now], (insErr) => {
+            stmt.run([apiBaseUrl, b.account, b.amount, now], (insErr) => {
               if (insErr && !failed) {
                 failed = true;
                 stmt.finalize(() => db!.run('ROLLBACK', () => reject(insErr)));

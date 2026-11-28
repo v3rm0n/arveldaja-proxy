@@ -7,11 +7,14 @@ import {
   getPendingChangesByIds,
   updateChangesetStatus,
   updatePendingChangeStatus,
+  resetFailedChangeToPending,
   syncChangesetStatus,
   deleteChangeset,
   deleteChangesets,
   moveChangesToChangeset,
 } from '../db';
+import { ChangeStatus } from '../types';
+import { getCurrentApiBaseUrl } from '../utils/env';
 import { executeChange } from '../utils/executor';
 import { invalidateJournalsCache } from '../utils/journals';
 import { tryAcquire, tryAcquireAll, releaseAll } from '../utils/locks';
@@ -21,7 +24,7 @@ const router = Router();
 // List all changesets
 router.get('/changesets', async (req, res) => {
   try {
-    const status = req.query.status as 'pending' | 'approved' | 'rejected' | undefined;
+    const status = req.query.status as ChangeStatus | undefined;
     const changesets = await getChangesets(status);
     res.json({ success: true, changesets });
   } catch (error) {
@@ -115,6 +118,17 @@ router.post('/changesets/:id/approve', async (req, res) => {
       });
     }
 
+    const currentBaseUrl = getCurrentApiBaseUrl();
+    const mismatched = pendingChanges.find(
+      c => c.apiBaseUrl && c.apiBaseUrl !== currentBaseUrl
+    );
+    if (mismatched) {
+      return res.status(409).json({
+        success: false,
+        error: `Environment mismatch: change ${mismatched.id.slice(0, 8)} was captured for ${mismatched.apiBaseUrl}, but server is configured for ${currentBaseUrl}`,
+      });
+    }
+
     const childLocks = tryAcquireAll(pendingChanges.map(c => `change:${c.id}`));
     if (!childLocks) {
       return res.status(409).json({
@@ -143,7 +157,7 @@ router.post('/changesets/:id/approve', async (req, res) => {
         const errorMsg = error instanceof Error ? error.message : 'Unknown error';
         await updatePendingChangeStatus(
           change.id,
-          'rejected',
+          'failed',
           resolvedBy,
           undefined,
           errorMsg
@@ -385,10 +399,66 @@ router.delete('/changesets/:id', async (req, res) => {
   }
 });
 
+// Retry all failed changes in a changeset
+router.post('/changesets/:id/retry', async (req, res) => {
+  const csLock = `changeset:${req.params.id}`;
+  if (!tryAcquire(csLock)) {
+    return res.status(409).json({
+      success: false,
+      error: 'Changeset is already being processed',
+    });
+  }
+
+  const heldLocks = [csLock];
+  try {
+    const result = await getChangesetWithChanges(req.params.id);
+    if (!result) {
+      return res.status(404).json({ success: false, error: 'Changeset not found' });
+    }
+
+    const failedChanges = result.changes.filter(c => c.status === 'failed');
+    if (failedChanges.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Changeset has no failed changes to retry',
+      });
+    }
+
+    const childLocks = tryAcquireAll(failedChanges.map(c => `change:${c.id}`));
+    if (!childLocks) {
+      return res.status(409).json({
+        success: false,
+        error: 'One or more changes in this changeset are already being processed',
+      });
+    }
+    heldLocks.push(...childLocks);
+
+    for (const change of failedChanges) {
+      await resetFailedChangeToPending(change.id);
+    }
+
+    const changesetStatus = await syncChangesetStatus(
+      req.params.id,
+      req.body?.resolvedBy || 'reviewer'
+    );
+
+    res.json({
+      success: true,
+      message: `Reset ${failedChanges.length} failed ${failedChanges.length === 1 ? 'change' : 'changes'} to pending`,
+      changesetStatus,
+    });
+  } catch (error) {
+    console.error('Error retrying changeset:', error);
+    res.status(500).json({ success: false, error: 'Failed to retry changeset' });
+  } finally {
+    releaseAll(heldLocks);
+  }
+});
+
 // Delete all changesets (optionally by status)
 router.delete('/changesets', async (req, res) => {
   try {
-    const status = req.query.status as 'pending' | 'approved' | 'rejected' | undefined;
+    const status = req.query.status as ChangeStatus | undefined;
     const deletedCount = await deleteChangesets(status);
 
     res.json({

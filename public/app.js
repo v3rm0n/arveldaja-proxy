@@ -414,13 +414,17 @@
         document.getElementById('stat-approved-sub').textContent =
             `${c.approved === 1 ? 'change' : 'changes'} · ${cs.approved} ${cs.approved === 1 ? 'changeset' : 'changesets'}`;
 
-        document.getElementById('stat-rejected').textContent = c.rejected;
+        const rejectedOrFailedChanges = (c.rejected || 0) + (c.failed || 0);
+        const rejectedOrFailedCs = (cs.rejected || 0) + (cs.failed || 0);
+        document.getElementById('stat-rejected').textContent = rejectedOrFailedChanges;
         document.getElementById('stat-rejected-sub').textContent =
-            `${c.rejected === 1 ? 'change' : 'changes'} · ${cs.rejected} ${cs.rejected === 1 ? 'changeset' : 'changesets'}`;
+            `${rejectedOrFailedChanges === 1 ? 'change' : 'changes'} · ${rejectedOrFailedCs} ${rejectedOrFailedCs === 1 ? 'changeset' : 'changesets'}`;
 
         document.getElementById('pill-count-pending').textContent = cs.pending;
         document.getElementById('pill-count-approved').textContent = cs.approved;
         document.getElementById('pill-count-rejected').textContent = cs.rejected;
+        const failedPill = document.getElementById('pill-count-failed');
+        if (failedPill) failedPill.textContent = cs.failed || 0;
         document.getElementById('pill-count-all').textContent = cs.total;
 
         const navBadge = document.getElementById('nav-pending-badge');
@@ -446,6 +450,7 @@
             pending: 'Pending Changesets',
             approved: 'Approved Changesets',
             rejected: 'Rejected Changesets',
+            failed: 'Failed Changesets',
             all: 'All Changesets',
         };
         document.getElementById('queue-heading').textContent = headingMap[state.filter] || 'Changesets';
@@ -598,7 +603,11 @@
                 ],
                 rejected: [
                     'No rejected changesets',
-                    'Rejected proposals and failed executions will be recorded here for auditability.',
+                    'Human-rejected proposals will be recorded here for auditability.',
+                ],
+                failed: [
+                    'No failed changesets',
+                    'Changesets that encountered an API execution error appear here and can be retried.',
                 ],
                 all: [
                     'No changesets yet',
@@ -702,6 +711,11 @@
                         ${isPending && cs.changesCount === 0 ? '<span class="empty-changeset-note">Empty changeset — move pending changes here or wait for agent writes.</span>' : ''}
                     </div>
                     <div class="changeset-actions-right">
+                        ${(cs.failedCount || 0) > 0 ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="retry-changeset" data-changeset-id="${escapeAttr(cs.id)}">
+                                ↻ Retry Failed (${cs.failedCount})
+                            </button>
+                        ` : ''}
                         ${isPending && pendingCount > 0 ? `
                             <button type="button" class="btn btn-reject btn-sm" data-action="reject-changeset" data-changeset-id="${escapeAttr(cs.id)}">
                                 Reject All
@@ -778,6 +792,16 @@
                         <span style="font-size: 12px; color: var(--text-muted);">${resolvedSummary}</span>
                     </div>
                     <div class="change-card-footer-right">
+                        ${(isPending || change.status === 'failed') ? `
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="edit-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
+                                Edit…
+                            </button>
+                        ` : ''}
+                        ${change.status === 'failed' ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="retry-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
+                                ↻ Retry
+                            </button>
+                        ` : ''}
                         ${isPending && otherPendingChangesets.length > 0 ? `
                             <button type="button" class="btn btn-ghost btn-sm" data-action="move-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
                                 Move…
@@ -1262,7 +1286,7 @@
                             8000
                         );
                         if (state.filter === 'pending') {
-                            state.filter = 'rejected';
+                            state.filter = 'failed';
                             state.userPickedFilter = true;
                         }
                         state.expandedChangesets.add(changesetId);
@@ -1459,6 +1483,108 @@
                 }
             },
         });
+    }
+
+    function openEditChangeModal(changeId, changesetId) {
+        const change = findChangeInCache(changesetId, changeId);
+        if (!change) return;
+        const prettyBody = change.body ? JSON.stringify(safeJsonParse(change.body) ?? change.body, null, 2) : '';
+
+        openModal({
+            title: 'Edit Change Payload',
+            confirmLabel: 'Save Changes',
+            confirmClass: 'btn-primary',
+            focusSelector: '#modal-edit-body',
+            bodyHtml: `
+                <div class="form-group">
+                    <label for="modal-edit-path">Endpoint Path</label>
+                    <input type="text" id="modal-edit-path" value="${escapeAttr(change.path)}" required>
+                </div>
+                <div class="form-group">
+                    <label for="modal-edit-body">JSON Body (leave empty for bodyless request)</label>
+                    <textarea id="modal-edit-body" rows="12" style="font-family: monospace; font-size: 12px;">${escapeHtml(prettyBody)}</textarea>
+                </div>
+            `,
+            onSubmit: async () => {
+                const pathVal = (document.getElementById('modal-edit-path')?.value || '').trim();
+                const bodyText = (document.getElementById('modal-edit-body')?.value || '').trim();
+                let parsedBody = null;
+                if (bodyText) {
+                    try {
+                        parsedBody = JSON.parse(bodyText);
+                    } catch {
+                        showToast('Body must be valid JSON.', 'warning');
+                        return;
+                    }
+                }
+                setModalSubmitting(true, 'Saving…');
+                try {
+                    const { res, data } = await apiFetch(`/api/changes/${encodeURIComponent(changeId)}`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: pathVal, body: parsedBody }),
+                    });
+                    if (handleAuthError(res, data)) {
+                        setModalSubmitting(false);
+                        return;
+                    }
+                    if (!res.ok || !data?.success) {
+                        throw new Error(data?.error || 'Failed to update change');
+                    }
+                    closeModal({ force: true });
+                    showToast('Change payload updated.', 'success');
+                    await loadChangesets({ silent: true });
+                } catch (err) {
+                    setModalSubmitting(false);
+                    showToast(`Update failed: ${err.message}`, 'error');
+                }
+            },
+        });
+    }
+
+    async function retryChange(changeId) {
+        try {
+            const { res, data } = await apiFetch(`/api/changes/${encodeURIComponent(changeId)}/retry`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({}),
+            });
+            if (handleAuthError(res, data)) return;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.error || 'Failed to retry change');
+            }
+            showToast('Change reset to pending.', 'success');
+            if (state.filter === 'failed') {
+                state.filter = 'pending';
+                state.userPickedFilter = true;
+            }
+            await loadChangesets({ silent: true });
+        } catch (err) {
+            showToast(`Retry failed: ${err.message}`, 'error');
+        }
+    }
+
+    async function retryChangeset(changesetId) {
+        try {
+            const { res, data } = await apiFetch(`/api/changesets/${encodeURIComponent(changesetId)}/retry`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({}),
+            });
+            if (handleAuthError(res, data)) return;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.error || 'Failed to retry changeset');
+            }
+            showToast(data.message || 'Failed changes reset to pending.', 'success');
+            if (state.filter === 'failed') {
+                state.filter = 'pending';
+                state.userPickedFilter = true;
+            }
+            state.expandedChangesets.add(changesetId);
+            await loadChangesets({ silent: true });
+        } catch (err) {
+            showToast(`Retry failed: ${err.message}`, 'error');
+        }
     }
 
     function openMoveChangeModal(changeId, currentChangesetId) {
@@ -2113,6 +2239,18 @@
 
             case 'move-change':
                 openMoveChangeModal(trigger.dataset.changeId, trigger.dataset.changesetId);
+                break;
+
+            case 'edit-change':
+                openEditChangeModal(trigger.dataset.changeId, trigger.dataset.changesetId);
+                break;
+
+            case 'retry-change':
+                await retryChange(trigger.dataset.changeId);
+                break;
+
+            case 'retry-changeset':
+                await retryChangeset(trigger.dataset.changesetId);
                 break;
 
             case 'close-modal':

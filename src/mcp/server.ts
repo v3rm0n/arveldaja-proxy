@@ -27,8 +27,14 @@ import {
   setOpeningBalance,
   deleteOpeningBalance,
 } from '../db';
+import { ChangeStatus } from '../types';
 import { forwardReadRequest } from '../utils/executor';
 import { discoverAndStoreOpeningBalances } from '../utils/openingBalances';
+import {
+  getCompanyInfo,
+  getAccountBalancesReport,
+  getAccountDimensionsReport,
+} from '../utils/reporting';
 
 // Where the human reviews proposals; must match the Express server's port.
 const REVIEW_URL = `http://localhost:${process.env.PORT || 3000}/review`;
@@ -190,8 +196,57 @@ export function createMcpServer(): Server {
           },
         },
         {
+          name: 'get_company_info',
+          description: 'Get aggregated company details from e-Financials (name, address, VAT/tax numbers, invoice settings, and bank accounts with IBANs). Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {},
+          },
+        },
+        {
+          name: 'get_account_balances',
+          description: 'Compute opening, period change (debit/credit/net), and closing balances per account for a date range, automatically applying cached journal pagination and locally stored opening balances. Much faster and smaller than paginating /journals via query_api. Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              startDate: {
+                type: 'string',
+                description: 'Period start date in YYYY-MM-DD format',
+              },
+              endDate: {
+                type: 'string',
+                description: 'Period end date in YYYY-MM-DD format',
+              },
+              accounts: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional list of account codes to include (e.g. ["1020", "5140"]). Omit for all accounts.',
+              },
+              includeDimensions: {
+                type: 'boolean',
+                description: 'Include per-dimension balance breakdowns (default false)',
+              },
+            },
+            required: ['startDate', 'endDate'],
+          },
+        },
+        {
+          name: 'get_account_dimensions',
+          description: 'Get dimension usage statistics (first/last seen dates, transaction count, total debit/credit, net balance) for a specific account across all journals. Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              account: {
+                type: 'string',
+                description: 'Account code (e.g. "1750")',
+              },
+            },
+            required: ['account'],
+          },
+        },
+        {
           name: 'list_pending_changes',
-          description: 'List proposed changes and their review status. Defaults to changes awaiting human approval; pass status "approved" or "rejected" to see resolved changes including their execution result or rejection reason.',
+          description: 'List proposed changes and their review status. Defaults to changes awaiting human approval; pass status "approved", "rejected", or "failed" to see resolved changes including their execution result, error, or rejection reason.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -201,7 +256,7 @@ export function createMcpServer(): Server {
               },
               status: {
                 type: 'string',
-                enum: ['pending', 'approved', 'rejected'],
+                enum: ['pending', 'approved', 'rejected', 'failed'],
                 description: 'Optional: filter by status (default "pending")',
               },
             },
@@ -215,7 +270,7 @@ export function createMcpServer(): Server {
             properties: {
               status: {
                 type: 'string',
-                enum: ['pending', 'approved', 'rejected'],
+                enum: ['pending', 'approved', 'rejected', 'failed'],
                 description: 'Filter by status (optional)',
               },
             },
@@ -263,6 +318,15 @@ export function createMcpServer(): Server {
         case 'discover_opening_balances':
           return await handleDiscoverOpeningBalances(args);
 
+        case 'get_company_info':
+          return await handleGetCompanyInfo();
+
+        case 'get_account_balances':
+          return await handleGetAccountBalances(args);
+
+        case 'get_account_dimensions':
+          return await handleGetAccountDimensions(args);
+
         case 'list_pending_changes':
           return await handleListPendingChanges(args);
 
@@ -294,7 +358,7 @@ export function createMcpServer(): Server {
 // Handler implementations
 
 const ALLOWED_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const VALID_STATUSES = new Set(['pending', 'approved', 'rejected']);
+const VALID_STATUSES = new Set<ChangeStatus>(['pending', 'approved', 'rejected', 'failed']);
 
 function normalizeQueryParams(params: unknown): Record<string, string> {
   if (!params || typeof params !== 'object' || Array.isArray(params)) return {};
@@ -563,12 +627,50 @@ async function handleDiscoverOpeningBalances(args: any) {
   };
 }
 
+async function handleGetCompanyInfo() {
+  const company = await getCompanyInfo();
+  return {
+    content: [{ type: 'text', text: JSON.stringify(company, null, 2) }],
+  };
+}
+
+async function handleGetAccountBalances(args: any) {
+  const startDate = typeof args?.startDate === 'string' ? args.startDate.trim() : '';
+  const endDate = typeof args?.endDate === 'string' ? args.endDate.trim() : '';
+  if (!startDate || !endDate) {
+    throw new Error('startDate and endDate (YYYY-MM-DD) are required');
+  }
+  const accounts = Array.isArray(args?.accounts)
+    ? args.accounts.map((a: unknown) => String(a))
+    : undefined;
+  const report = await getAccountBalancesReport({
+    startDate,
+    endDate,
+    accounts,
+    includeDimensions: Boolean(args?.includeDimensions),
+  });
+  return {
+    content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+  };
+}
+
+async function handleGetAccountDimensions(args: any) {
+  const account = typeof args?.account === 'string' ? args.account.trim() : '';
+  if (!account) {
+    throw new Error('account code is required');
+  }
+  const report = await getAccountDimensionsReport(account);
+  return {
+    content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+  };
+}
+
 async function handleListPendingChanges(args: any) {
   const rawStatus = args?.status ?? 'pending';
   if (!VALID_STATUSES.has(rawStatus)) {
-    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, or rejected`);
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, rejected, or failed`);
   }
-  const status = rawStatus as 'pending' | 'approved' | 'rejected';
+  const status = rawStatus as ChangeStatus;
   const changes = await getPendingChanges(status, args?.changesetId);
 
   if (changes.length === 0) {
@@ -615,9 +717,9 @@ async function handleListPendingChanges(args: any) {
 async function handleListChangesets(args: any) {
   const rawStatus = args?.status;
   if (rawStatus !== undefined && !VALID_STATUSES.has(rawStatus)) {
-    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, or rejected`);
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, rejected, or failed`);
   }
-  const changesets = await getChangesets(rawStatus as 'pending' | 'approved' | 'rejected' | undefined);
+  const changesets = await getChangesets(rawStatus as ChangeStatus | undefined);
 
   if (changesets.length === 0) {
     return {
