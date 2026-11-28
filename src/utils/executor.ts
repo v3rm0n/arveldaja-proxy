@@ -1,12 +1,139 @@
 import { PendingChange, ApiCredentials } from '../types';
 
 const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+export class UpstreamApiError extends Error {
+  public readonly status: number;
+  public readonly body: unknown;
+
+  constructor(status: number, body: unknown) {
+    const serialized = typeof body === 'string' ? body : JSON.stringify(body);
+    super(`API error: ${status} - ${serialized}`);
+    this.name = 'UpstreamApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function getTimeoutMs(): number {
+  const parsed = Number(process.env.API_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS;
+}
+
+function appendQueryParams(url: URL, query: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(query)) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null && item !== '') {
+          url.searchParams.append(key, String(item));
+        }
+      }
+    } else if (value !== undefined && value !== null && value !== '') {
+      url.searchParams.append(key, String(value));
+    }
+  }
+}
+
+async function parseUpstreamResponse(response: Response): Promise<any> {
+  if (response.status === 204 || response.status === 205) {
+    if (!response.ok) {
+      throw new UpstreamApiError(response.status, null);
+    }
+    return null;
+  }
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.trim().length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!response.ok) {
+    throw new UpstreamApiError(response.status, parsed);
+  }
+
+  return parsed;
+}
+
+export function transformJournalPayload(bodyObj: any): any {
+  if (!bodyObj || typeof bodyObj !== 'object') return bodyObj;
+
+  const normalize = (payload: any) => {
+    const copy = { ...payload };
+    if (copy.description && !copy.title) {
+      copy.title = copy.description;
+    }
+    return copy;
+  };
+
+  if (Array.isArray(bodyObj.transactions) && !bodyObj.postings) {
+    const postings = [];
+    for (const tx of bodyObj.transactions) {
+      const amount = parseFloat(String(tx.amount));
+      if (!Number.isFinite(amount)) {
+        throw new Error(`Invalid transaction amount: ${String(tx.amount)}`);
+      }
+      const currency = tx.cl_currencies_id || tx.currency || 'EUR';
+
+      const buildPosting = (accountRaw: unknown, type: 'D' | 'C', dimensionRaw: unknown) => {
+        const accountId = parseInt(String(accountRaw), 10);
+        if (!Number.isInteger(accountId)) {
+          throw new Error(`Invalid account code: ${String(accountRaw)}`);
+        }
+        const posting: Record<string, unknown> = {
+          accounts_id: accountId,
+          type,
+          amount,
+          base_amount: amount,
+          cl_currencies_id: currency,
+          is_deleted: false,
+        };
+        if (dimensionRaw !== undefined && dimensionRaw !== null && dimensionRaw !== '') {
+          const dimId = Number(dimensionRaw);
+          posting.accounts_dimensions_id = Number.isFinite(dimId) ? dimId : dimensionRaw;
+        }
+        if (typeof tx.description === 'string' && tx.description.trim()) {
+          posting.description = tx.description;
+        }
+        if (tx.client_id !== undefined && tx.client_id !== null) {
+          posting.client_id = tx.client_id;
+        }
+        return posting;
+      };
+
+      if (tx.debit_account) {
+        postings.push(
+          buildPosting(tx.debit_account, 'D', tx.debit_dimension_id ?? tx.accounts_dimensions_id)
+        );
+      }
+      if (tx.credit_account) {
+        postings.push(
+          buildPosting(tx.credit_account, 'C', tx.credit_dimension_id ?? tx.accounts_dimensions_id)
+        );
+      }
+    }
+
+    const apiBody = normalize({
+      ...bodyObj,
+      postings,
+    });
+    delete apiBody.transactions;
+    return apiBody;
+  }
+
+  return normalize(bodyObj);
+}
 
 // Ensure a resolved request URL stays on the configured API host AND within
 // its base path (e.g. /v1/). `new URL(path, base)` silently discards the base
 // if `path` contains a scheme/authority ("https://evil.com/...") or escapes
 // the base path via leading "//" or ".." segments.
-function resolveApiUrl(rawPath: string, rawBaseUrl: string): URL {
+export function resolveApiUrl(rawPath: string, rawBaseUrl: string): URL {
   const baseUrl = rawBaseUrl.endsWith('/') ? rawBaseUrl : `${rawBaseUrl}/`;
   const parsedBase = new URL(baseUrl);
   const basePathPrefix = parsedBase.pathname; // always ends with '/'
@@ -43,9 +170,7 @@ export async function executeChange(change: PendingChange): Promise<any> {
   }
   
   const url = resolveApiUrl(change.path, credentials.baseUrl);
-  Object.entries(change.query).forEach(([key, value]) => {
-    if (value) url.searchParams.append(key, value);
-  });
+  appendQueryParams(url, change.query || {});
   
   // Import auth module dynamically to avoid circular deps
   const { signRequest } = await import('./auth');
@@ -56,53 +181,8 @@ export async function executeChange(change: PendingChange): Promise<any> {
   // Transform body format if needed (transactions -> postings)
   let requestBody = change.body;
   if (change.body && change.path.includes('/journals')) {
-    try {
-      const bodyObj = JSON.parse(change.body);
-      const normalizeJournalPayload = (payload: any) => {
-        if (payload.description && !payload.title) {
-          payload.title = payload.description;
-        }
-        return payload;
-      };
-
-      if (bodyObj.transactions && !bodyObj.postings) {
-        // Convert simplified format to API format
-        const postings = [];
-        for (const tx of bodyObj.transactions) {
-          if (tx.debit_account) {
-            postings.push({
-              accounts_id: parseInt(tx.debit_account),
-              type: 'D',
-              amount: parseFloat(tx.amount),
-              base_amount: parseFloat(tx.amount),
-              cl_currencies_id: 'EUR',
-              is_deleted: false,
-            });
-          }
-          if (tx.credit_account) {
-            postings.push({
-              accounts_id: parseInt(tx.credit_account),
-              type: 'C',
-              amount: parseFloat(tx.amount),
-              base_amount: parseFloat(tx.amount),
-              cl_currencies_id: 'EUR',
-              is_deleted: false,
-            });
-          }
-        }
-        
-        const apiBody = normalizeJournalPayload({
-          ...bodyObj,
-          postings,
-        });
-        delete apiBody.transactions;
-        requestBody = JSON.stringify(apiBody);
-      } else {
-        requestBody = JSON.stringify(normalizeJournalPayload(bodyObj));
-      }
-    } catch (e) {
-      console.error('Failed to transform body:', e);
-    }
+    const bodyObj = JSON.parse(change.body);
+    requestBody = JSON.stringify(transformJournalPayload(bodyObj));
   }
   
   // Execute request
@@ -113,22 +193,17 @@ export async function executeChange(change: PendingChange): Promise<any> {
       ...authHeaders,
     },
     body: requestBody || undefined,
+    signal: AbortSignal.timeout(getTimeoutMs()),
   });
   
-  const responseData = await response.json();
-  
-  if (!response.ok) {
-    throw new Error(`API error: ${response.status} - ${JSON.stringify(responseData)}`);
-  }
-  
-  return responseData;
+  return parseUpstreamResponse(response);
 }
 
 export async function forwardReadRequest(
   method: string,
   path: string,
-  query: Record<string, string>,
-  _headers: Record<string, string>
+  query: Record<string, unknown>,
+  _headers: Record<string, string> = {}
 ): Promise<any> {
   const credentials: ApiCredentials = {
     apiKeyId: process.env.API_KEY_ID || '',
@@ -142,9 +217,7 @@ export async function forwardReadRequest(
   }
   
   const url = resolveApiUrl(path, credentials.baseUrl);
-  Object.entries(query).forEach(([key, value]) => {
-    if (value) url.searchParams.append(key, value);
-  });
+  appendQueryParams(url, query || {});
   
   const { signRequest } = await import('./auth');
   const authHeaders = signRequest(method, url.pathname, credentials);
@@ -155,13 +228,8 @@ export async function forwardReadRequest(
       'Content-Type': 'application/json',
       ...authHeaders,
     },
+    signal: AbortSignal.timeout(getTimeoutMs()),
   });
   
-  const responseData = await response.json();
-  
-  if (!response.ok) {
-    throw new Error(`API error: ${response.status} - ${JSON.stringify(responseData)}`);
-  }
-  
-  return responseData;
+  return parseUpstreamResponse(response);
 }

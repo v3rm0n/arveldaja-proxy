@@ -160,25 +160,33 @@
             const postings = [];
             for (const tx of bodyObj.transactions) {
                 const amt = parseFloat(tx.amount);
-                if (tx.debit_account) {
-                    postings.push({
-                        accounts_id: parseInt(tx.debit_account, 10),
-                        type: 'D',
+                const currency = tx.cl_currencies_id || tx.currency || 'EUR';
+                const buildPosting = (accountRaw, type, dimRaw) => {
+                    const posting = {
+                        accounts_id: parseInt(accountRaw, 10),
+                        type,
                         amount: amt,
                         base_amount: amt,
-                        cl_currencies_id: 'EUR',
+                        cl_currencies_id: currency,
                         is_deleted: false,
-                    });
+                    };
+                    if (dimRaw !== undefined && dimRaw !== null && dimRaw !== '') {
+                        const dimId = Number(dimRaw);
+                        posting.accounts_dimensions_id = Number.isFinite(dimId) ? dimId : dimRaw;
+                    }
+                    if (typeof tx.description === 'string' && tx.description.trim()) {
+                        posting.description = tx.description;
+                    }
+                    if (tx.client_id !== undefined && tx.client_id !== null) {
+                        posting.client_id = tx.client_id;
+                    }
+                    return posting;
+                };
+                if (tx.debit_account) {
+                    postings.push(buildPosting(tx.debit_account, 'D', tx.debit_dimension_id ?? tx.accounts_dimensions_id));
                 }
                 if (tx.credit_account) {
-                    postings.push({
-                        accounts_id: parseInt(tx.credit_account, 10),
-                        type: 'C',
-                        amount: amt,
-                        base_amount: amt,
-                        cl_currencies_id: 'EUR',
-                        is_deleted: false,
-                    });
+                    postings.push(buildPosting(tx.credit_account, 'C', tx.credit_dimension_id ?? tx.accounts_dimensions_id));
                 }
             }
             const apiBody = normalize({ ...bodyObj, postings });

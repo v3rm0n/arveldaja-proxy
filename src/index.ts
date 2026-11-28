@@ -9,7 +9,7 @@ import apiRoutes from './routes/api';
 import companyRoutes from './routes/company';
 import changesetRoutes from './routes/changesets';
 import mcpRoutes from './routes/mcp';
-import { forwardReadRequest } from './utils/executor';
+import { forwardReadRequest, UpstreamApiError } from './utils/executor';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -152,14 +152,20 @@ app.all('/proxy/*splat', captureMiddleware, async (req, res) => {
     const result = await forwardReadRequest(
       req.method,
       targetPath,
-      req.query as Record<string, string>,
-      Object.fromEntries(
-        Object.entries(req.headers).map(([k, v]) => [k, String(v)])
-      )
+      req.query as Record<string, unknown>
     );
     
     res.json(result);
   } catch (error) {
+    if (error instanceof UpstreamApiError) {
+      if (error.body !== null && typeof error.body === 'object') {
+        return res.status(error.status).json(error.body);
+      }
+      return res.status(error.status).json({
+        success: false,
+        error: error.message,
+      });
+    }
     console.error('Proxy error:', error);
     res.status(500).json({
       success: false,
