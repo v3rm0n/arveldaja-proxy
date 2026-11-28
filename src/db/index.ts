@@ -218,6 +218,102 @@ export async function initDatabase(dbPathOverride?: string): Promise<void> {
   });
 }
 
+export async function closeDatabase(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      resolve();
+      return;
+    }
+    const handle = db;
+    db = null;
+    handle.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+export async function getStatsSummary(): Promise<{
+  stats: { pending: number; approved: number; rejected: number; failed: number; total: number };
+  changesets: { pending: number; approved: number; rejected: number; failed: number; total: number };
+}> {
+  const [changeRows, csRows] = await Promise.all([
+    allSql<{ status: string; count: number }>(
+      'SELECT status, COUNT(*) AS count FROM pending_changes GROUP BY status'
+    ),
+    allSql<{ status: string; count: number }>(
+      'SELECT status, COUNT(*) AS count FROM changesets GROUP BY status'
+    ),
+  ]);
+
+  const toBucket = (rows: { status: string; count: number }[]) => {
+    const out = { pending: 0, approved: 0, rejected: 0, failed: 0, total: 0 };
+    for (const r of rows) {
+      const c = Number(r.count) || 0;
+      if (r.status === 'pending') out.pending = c;
+      else if (r.status === 'approved') out.approved = c;
+      else if (r.status === 'rejected') out.rejected = c;
+      else if (r.status === 'failed') out.failed = c;
+      out.total += c;
+    }
+    return out;
+  };
+
+  return {
+    stats: toBucket(changeRows),
+    changesets: toBucket(csRows),
+  };
+}
+
+export async function createChangesetWithChange(
+  changeset: Changeset,
+  change: PendingChange
+): Promise<void> {
+  if (!db) {
+    throw new Error('Database not initialized');
+  }
+  await runSql('BEGIN IMMEDIATE');
+  try {
+    await runSql(
+      `INSERT INTO changesets
+       (id, name, description, status, created_at, resolved_at, resolved_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        changeset.id,
+        changeset.name,
+        changeset.description || null,
+        changeset.status,
+        changeset.createdAt,
+        changeset.resolvedAt,
+        changeset.resolvedBy,
+      ]
+    );
+    await runSql(
+      `INSERT INTO pending_changes
+       (id, changeset_id, method, path, original_url, headers, body, query, status, created_at, resolved_at, resolved_by, response, error, api_base_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        change.id,
+        changeset.id,
+        change.method,
+        change.path,
+        change.originalUrl,
+        JSON.stringify(change.headers),
+        change.body,
+        JSON.stringify(change.query),
+        change.status,
+        change.createdAt,
+        change.resolvedAt,
+        change.resolvedBy,
+        change.response,
+        change.error,
+        change.apiBaseUrl ?? getCurrentApiBaseUrl(),
+      ]
+    );
+    await runSql('COMMIT');
+  } catch (err) {
+    await runSql('ROLLBACK').catch(() => {});
+    throw err;
+  }
+}
+
 // Changeset operations
 export async function createChangeset(changeset: Changeset): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -247,105 +343,105 @@ export async function createChangeset(changeset: Changeset): Promise<void> {
   });
 }
 
-export async function getChangesets(status?: ChangeStatus): Promise<ChangesetSummary[]> {
-  return new Promise((resolve, reject) => {
-    if (!db) {
-      reject(new Error('Database not initialized'));
-      return;
+export async function getChangesets(
+  status?: ChangeStatus,
+  pagination?: { limit?: number; offset?: number }
+): Promise<ChangesetSummary[]> {
+  if (!db) {
+    throw new Error('Database not initialized');
+  }
+
+  let query = 'SELECT * FROM changesets';
+  const params: (string | number)[] = [];
+
+  if (status) {
+    query += ' WHERE status = ?';
+    params.push(status);
+  }
+
+  query += ' ORDER BY created_at DESC';
+
+  if (pagination?.limit !== undefined) {
+    query += ' LIMIT ?';
+    params.push(pagination.limit);
+    if (pagination.offset !== undefined) {
+      query += ' OFFSET ?';
+      params.push(pagination.offset);
     }
+  }
 
-    let query = 'SELECT * FROM changesets';
-    const params: string[] = [];
+  const csRows = await allSql<any>(query, params);
+  if (csRows.length === 0) {
+    return [];
+  }
 
-    if (status) {
-      query += ' WHERE status = ?';
-      params.push(status);
-    }
+  // Fetch child changes in chunks of 500 to stay well below SQLite's variable limit
+  const ids = csRows.map((r) => r.id);
+  const pcRows: any[] = [];
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await allSql<any>(
+      `SELECT changeset_id, method, path, status, body FROM pending_changes WHERE changeset_id IN (${placeholders})`,
+      chunk
+    );
+    pcRows.push(...rows);
+  }
 
-    query += ' ORDER BY created_at DESC';
+  const byChangeset = new Map<string, any[]>();
+  for (const pc of pcRows) {
+    const list = byChangeset.get(pc.changeset_id) || [];
+    list.push(pc);
+    byChangeset.set(pc.changeset_id, list);
+  }
 
-    db.all(query, params, (err, csRows: any[]) => {
-      if (err) {
-        reject(err);
-        return;
-      }
+  return csRows.map((row) => {
+    const changes = byChangeset.get(row.id) || [];
+    const methodCounts: Record<string, number> = {};
+    let pendingCount = 0;
+    let approvedCount = 0;
+    let rejectedCount = 0;
+    let failedCount = 0;
+    let journalSum = 0;
+    let hasJournalAmount = false;
+    let hasUnbalanced = false;
 
-      if (csRows.length === 0) {
-        resolve([]);
-        return;
-      }
+    for (const ch of changes) {
+      const m = String(ch.method || 'POST').toUpperCase();
+      methodCounts[m] = (methodCounts[m] || 0) + 1;
+      if (ch.status === 'pending') pendingCount++;
+      else if (ch.status === 'approved') approvedCount++;
+      else if (ch.status === 'rejected') rejectedCount++;
+      else if (ch.status === 'failed') failedCount++;
 
-      const ids = csRows.map(r => r.id);
-      const placeholders = ids.map(() => '?').join(',');
-
-      db!.all(
-        `SELECT changeset_id, method, path, status, body FROM pending_changes WHERE changeset_id IN (${placeholders})`,
-        ids,
-        (pcErr, pcRows: any[]) => {
-          if (pcErr) {
-            reject(pcErr);
-            return;
-          }
-
-          const byChangeset = new Map<string, any[]>();
-          for (const pc of pcRows) {
-            const list = byChangeset.get(pc.changeset_id) || [];
-            list.push(pc);
-            byChangeset.set(pc.changeset_id, list);
-          }
-
-          resolve(
-            csRows.map(row => {
-              const changes = byChangeset.get(row.id) || [];
-              const methodCounts: Record<string, number> = {};
-              let pendingCount = 0;
-              let approvedCount = 0;
-              let rejectedCount = 0;
-              let failedCount = 0;
-              let journalSum = 0;
-              let hasJournalAmount = false;
-              let hasUnbalanced = false;
-
-              for (const ch of changes) {
-                const m = String(ch.method || 'POST').toUpperCase();
-                methodCounts[m] = (methodCounts[m] || 0) + 1;
-                if (ch.status === 'pending') pendingCount++;
-                else if (ch.status === 'approved') approvedCount++;
-                else if (ch.status === 'rejected') rejectedCount++;
-                else if (ch.status === 'failed') failedCount++;
-
-                if (String(ch.path || '').includes('/journals')) {
-                  const summary = summarizeJournalBody(ch.body);
-                  if (summary) {
-                    journalSum += summary.debitTotal;
-                    hasJournalAmount = true;
-                    if (!summary.balanced) hasUnbalanced = true;
-                  }
-                }
-              }
-
-              return {
-                id: row.id,
-                name: row.name,
-                description: row.description,
-                status: row.status,
-                createdAt: row.created_at,
-                resolvedAt: row.resolved_at,
-                resolvedBy: row.resolved_by,
-                changesCount: changes.length,
-                pendingCount,
-                approvedCount,
-                rejectedCount,
-                failedCount,
-                methodCounts,
-                totalAmount: hasJournalAmount ? Math.round(journalSum * 100) / 100 : null,
-                hasUnbalanced,
-              };
-            })
-          );
+      if (String(ch.path || '').includes('/journals')) {
+        const summary = summarizeJournalBody(ch.body);
+        if (summary) {
+          journalSum += summary.debitTotal;
+          hasJournalAmount = true;
+          if (!summary.balanced) hasUnbalanced = true;
         }
-      );
-    });
+      }
+    }
+
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      status: row.status,
+      createdAt: row.created_at,
+      resolvedAt: row.resolved_at,
+      resolvedBy: row.resolved_by,
+      changesCount: changes.length,
+      pendingCount,
+      approvedCount,
+      rejectedCount,
+      failedCount,
+      methodCounts,
+      totalAmount: hasJournalAmount ? Math.round(journalSum * 100) / 100 : null,
+      hasUnbalanced,
+    };
   });
 }
 
@@ -515,7 +611,11 @@ export async function createPendingChange(change: PendingChange): Promise<void> 
   });
 }
 
-export async function getPendingChanges(status?: ChangeStatus, changesetId?: string): Promise<PendingChange[]> {
+export async function getPendingChanges(
+  status?: ChangeStatus,
+  changesetId?: string,
+  pagination?: { limit?: number; offset?: number }
+): Promise<PendingChange[]> {
   return new Promise((resolve, reject) => {
     if (!db) {
       reject(new Error('Database not initialized'));
@@ -523,7 +623,7 @@ export async function getPendingChanges(status?: ChangeStatus, changesetId?: str
     }
     
     let query = 'SELECT * FROM pending_changes';
-    const params: (string | null)[] = [];
+    const params: (string | number | null)[] = [];
     const conditions: string[] = [];
     
     if (status) {
@@ -541,6 +641,15 @@ export async function getPendingChanges(status?: ChangeStatus, changesetId?: str
     }
     
     query += ' ORDER BY created_at DESC';
+
+    if (pagination?.limit !== undefined) {
+      query += ' LIMIT ?';
+      params.push(pagination.limit);
+      if (pagination.offset !== undefined) {
+        query += ' OFFSET ?';
+        params.push(pagination.offset);
+      }
+    }
     
     db.all(query, params, (err, rows: any[]) => {
       if (err) {

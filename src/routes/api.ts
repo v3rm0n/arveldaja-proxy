@@ -6,7 +6,7 @@ import {
   resetFailedChangeToPending,
   updatePendingChangePayload,
   deletePendingChange,
-  getChangesets,
+  getStatsSummary,
   syncChangesetStatus,
 } from '../db';
 import { ChangeStatus } from '../types';
@@ -36,11 +36,24 @@ router.get('/status', (_req, res) => {
   });
 });
 
+function parsePagination(query: Record<string, unknown>): { limit?: number; offset?: number } | undefined {
+  const limit = query.limit !== undefined ? Number(query.limit) : undefined;
+  const offset = query.offset !== undefined ? Number(query.offset) : undefined;
+  if (limit !== undefined && Number.isInteger(limit) && limit > 0) {
+    return {
+      limit: Math.min(limit, 500),
+      offset: offset !== undefined && Number.isInteger(offset) && offset >= 0 ? offset : 0,
+    };
+  }
+  return undefined;
+}
+
 // List all pending changes
 router.get('/changes', async (req, res) => {
   try {
     const status = req.query.status as ChangeStatus | undefined;
-    const changes = await getPendingChanges(status);
+    const pagination = parsePagination(req.query as Record<string, unknown>);
+    const changes = await getPendingChanges(status, undefined, pagination);
     res.json({ success: true, changes });
   } catch (error) {
     console.error('Error fetching changes:', error);
@@ -407,38 +420,13 @@ router.delete('/changes/:id', async (req, res) => {
   }
 });
 
-// Get statistics
+// Get statistics (fast SQL COUNT(*) grouped by status)
 router.get('/stats', async (_req, res) => {
   try {
-    const [pending, approved, rejected, failed, changesets] = await Promise.all([
-      getPendingChanges('pending'),
-      getPendingChanges('approved'),
-      getPendingChanges('rejected'),
-      getPendingChanges('failed'),
-      getChangesets(),
-    ]);
-
-    const csPending = changesets.filter(c => c.status === 'pending').length;
-    const csApproved = changesets.filter(c => c.status === 'approved').length;
-    const csRejected = changesets.filter(c => c.status === 'rejected').length;
-    const csFailed = changesets.filter(c => c.status === 'failed').length;
-    
+    const summary = await getStatsSummary();
     res.json({
       success: true,
-      stats: {
-        pending: pending.length,
-        approved: approved.length,
-        rejected: rejected.length,
-        failed: failed.length,
-        total: pending.length + approved.length + rejected.length + failed.length,
-      },
-      changesets: {
-        pending: csPending,
-        approved: csApproved,
-        rejected: csRejected,
-        failed: csFailed,
-        total: changesets.length,
-      },
+      ...summary,
     });
   } catch (error) {
     console.error('Error fetching stats:', error);

@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
-import { initDatabase } from './db';
+import { initDatabase, closeDatabase } from './db';
 import { captureMiddleware, isReadOperation, isWriteOperation } from './middleware/capture';
 import apiRoutes from './routes/api';
 import companyRoutes from './routes/company';
@@ -230,7 +230,7 @@ async function start() {
     await initDatabase();
     console.log('Database initialized');
     
-    app.listen(PORT, HOST, () => {
+    const server = app.listen(PORT, HOST, () => {
       console.log(`
 ╔══════════════════════════════════════════════════════════╗
 ║           e-arveldaja Proxy Server                       ║
@@ -243,6 +243,17 @@ async function start() {
 ╚══════════════════════════════════════════════════════════╝
       `);
     });
+
+    const shutdown = (signal: string) => {
+      console.log(`Received ${signal}, shutting down gracefully...`);
+      server.close(() => {
+        closeDatabase()
+          .catch((err) => console.error('Error closing database:', err))
+          .finally(() => process.exit(0));
+      });
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
   } catch (error) {
     console.error('Failed to start server:', error);
     process.exit(1);

@@ -11,8 +11,9 @@
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "mcp": "node dist/mcp-server.js",
-    "lint": "eslint \"src/**/*.ts\"",
-    "typecheck": "tsc --noEmit"
+    "lint": "eslint \"src/**/*.ts\" \"tests/**/*.ts\" \"public/**/*.js\"",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test \"tests/**/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

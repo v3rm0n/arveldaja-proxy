@@ -1126,7 +1126,7 @@
         return list.find(c => c.id === changeId) || null;
     }
 
-    function handleAuthError(res, data) {
+    function handleAuthError(res, _data) {
         if (res.status === 401) {
             showToast('Authentication token required for write operations.', 'warning');
             openAuthModal();

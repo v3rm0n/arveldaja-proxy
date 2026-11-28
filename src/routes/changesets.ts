@@ -25,7 +25,16 @@ const router = Router();
 router.get('/changesets', async (req, res) => {
   try {
     const status = req.query.status as ChangeStatus | undefined;
-    const changesets = await getChangesets(status);
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+    const offset = req.query.offset !== undefined ? Number(req.query.offset) : undefined;
+    const pagination =
+      limit !== undefined && Number.isInteger(limit) && limit > 0
+        ? {
+            limit: Math.min(limit, 500),
+            offset: offset !== undefined && Number.isInteger(offset) && offset >= 0 ? offset : 0,
+          }
+        : undefined;
+    const changesets = await getChangesets(status, pagination);
     res.json({ success: true, changesets });
   } catch (error) {
     console.error('Error fetching changesets:', error);

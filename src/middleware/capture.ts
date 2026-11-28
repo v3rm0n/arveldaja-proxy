@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'crypto';
-import { createPendingChange, createChangeset, getChangesetById } from '../db';
+import { createPendingChange, createChangesetWithChange, getChangesetById } from '../db';
 import { Changeset } from '../types';
 
 // HTTP methods that modify data and require approval
@@ -60,45 +60,36 @@ export function captureMiddleware(
   // Use the already-parsed body from express.json()
   const body = req.body ? JSON.stringify(req.body) : null;
   
-  // Helper function to create the change
-  const doCreateChange = (finalChangesetId: string) => {
-    createPendingChange({
-      id: changeId,
+  const buildPendingChange = (finalChangesetId: string) => ({
+    id: changeId,
+    changesetId: finalChangesetId,
+    method: req.method,
+    path: req.path,
+    originalUrl: req.originalUrl,
+    headers: sanitizeCapturedHeaders(req.headers),
+    body: body,
+    query: req.query as Record<string, string>,
+    status: 'pending' as const,
+    createdAt: new Date().toISOString(),
+    resolvedAt: null,
+    resolvedBy: null,
+    response: null,
+    error: null,
+  });
+
+  const respondCaptured = (finalChangesetId: string) => {
+    console.log(`Captured ${req.method} ${req.path} as change ${changeId} in changeset ${finalChangesetId}`);
+    res.status(202).json({
+      success: true,
+      message: 'Change captured and pending approval',
+      changeId,
       changesetId: finalChangesetId,
-      method: req.method,
-      path: req.path,
-      originalUrl: req.originalUrl,
-      headers: sanitizeCapturedHeaders(req.headers),
-      body: body,
-      query: req.query as Record<string, string>,
       status: 'pending',
-      createdAt: new Date().toISOString(),
-      resolvedAt: null,
-      resolvedBy: null,
-      response: null,
-      error: null,
-    }).then(() => {
-      console.log(`Captured ${req.method} ${req.path} as change ${changeId} in changeset ${finalChangesetId}`);
-      
-      // Return 202 Accepted with info about pending approval
-      res.status(202).json({
-        success: true,
-        message: 'Change captured and pending approval',
-        changeId,
-        changesetId: finalChangesetId,
-        status: 'pending',
-        reviewUrl: `/review/${changeId}`,
-      });
-    }).catch((error) => {
-      console.error('Failed to capture change:', error);
-      res.status(500).json({
-        success: false,
-        error: 'Failed to capture change for approval',
-      });
+      reviewUrl: `/review/${changeId}`,
     });
   };
   
-  // If no changeset ID provided, auto-create a single-change changeset
+  // If no changeset ID provided, auto-create a single-change changeset atomically
   if (!changesetId) {
     const autoChangesetId = randomUUID();
     const changeset: Changeset = {
@@ -111,13 +102,13 @@ export function captureMiddleware(
       resolvedBy: null,
     };
     
-    createChangeset(changeset).then(() => {
-      doCreateChange(autoChangesetId);
+    createChangesetWithChange(changeset, buildPendingChange(autoChangesetId)).then(() => {
+      respondCaptured(autoChangesetId);
     }).catch((error) => {
-      console.error('Failed to create auto-changeset:', error);
+      console.error('Failed to capture change:', error);
       res.status(500).json({
         success: false,
-        error: 'Failed to create changeset for change',
+        error: 'Failed to capture change for approval',
       });
     });
   } else {
@@ -136,12 +127,14 @@ export function captureMiddleware(
         });
         return;
       }
-      doCreateChange(existing.id);
+      return createPendingChange(buildPendingChange(existing.id)).then(() => {
+        respondCaptured(existing.id);
+      });
     }).catch((error) => {
-      console.error('Failed to validate changeset:', error);
+      console.error('Failed to capture change:', error);
       res.status(500).json({
         success: false,
-        error: 'Failed to validate changeset for change',
+        error: 'Failed to capture change for approval',
       });
     });
   }
