@@ -715,6 +715,60 @@ export async function deleteOpeningBalance(account: string): Promise<boolean> {
   });
 }
 
+export async function replaceOpeningBalances(
+  balances: { account: string; amount: number }[]
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!db) {
+      reject(new Error('Database not initialized'));
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.serialize(() => {
+      db!.run('BEGIN IMMEDIATE', (beginErr) => {
+        if (beginErr) {
+          reject(beginErr);
+          return;
+        }
+
+        db!.run('DELETE FROM opening_balances', (delErr) => {
+          if (delErr) {
+            db!.run('ROLLBACK', () => reject(delErr));
+            return;
+          }
+
+          if (balances.length === 0) {
+            db!.run('COMMIT', (commitErr) => (commitErr ? reject(commitErr) : resolve()));
+            return;
+          }
+
+          const stmt = db!.prepare(
+            'INSERT INTO opening_balances (account, amount, updated_at) VALUES (?, ?, ?)'
+          );
+          let failed = false;
+          for (const b of balances) {
+            stmt.run([b.account, b.amount, now], (insErr) => {
+              if (insErr && !failed) {
+                failed = true;
+                stmt.finalize(() => db!.run('ROLLBACK', () => reject(insErr)));
+              }
+            });
+          }
+          stmt.finalize((finErr) => {
+            if (failed) return;
+            if (finErr) {
+              db!.run('ROLLBACK', () => reject(finErr));
+              return;
+            }
+            db!.run('COMMIT', (commitErr) => (commitErr ? reject(commitErr) : resolve()));
+          });
+        });
+      });
+    });
+  });
+}
+
 export async function moveChangesToChangeset(changeIds: string[], changesetId: string): Promise<number> {
   return new Promise((resolve, reject) => {
     if (!db) {

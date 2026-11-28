@@ -11,8 +11,9 @@ interface Posting {
   id: number;
   accounts_id: number;
   accounts_dimensions_id?: number;
-  type: 'D' | 'C';
+  type: 'D' | 'C' | string;
   amount: number;
+  is_deleted?: boolean;
 }
 
 interface AccountDimension {
@@ -51,11 +52,13 @@ function getDimensionName(dimId: number, dimensionMap: Map<string, AccountDimens
 
 function updateBalance(tracker: BalanceTracker, posting: Pick<Posting, 'type' | 'amount'>, journalDate: Date, start: Date, end: Date): void {
   const amount = posting.amount;
+  const type = String(posting.type || '').toUpperCase();
+  if (type !== 'D' && type !== 'C') return;
   
   if (journalDate < start) {
-    tracker.openingBalance += posting.type === 'D' ? amount : -amount;
+    tracker.openingBalance += type === 'D' ? amount : -amount;
   } else if (journalDate <= end) {
-    if (posting.type === 'D') {
+    if (type === 'D') {
       tracker.debitChange += amount;
     } else {
       tracker.creditChange += amount;
@@ -154,11 +157,16 @@ router.get('/account-dimensions', async (req, res) => {
     }>();
 
     for (const journal of journals) {
+      if (journal.is_deleted || journal.registered === false) continue;
       const journalDate = journal.effective_date;
       const postings: Posting[] = journal.postings || [];
 
       for (const posting of postings) {
+        if (posting.is_deleted) continue;
         if (String(posting.accounts_id) !== accountId || !posting.accounts_dimensions_id) continue;
+
+        const type = String(posting.type || '').toUpperCase();
+        if (type !== 'D' && type !== 'C') continue;
 
         const dimId = posting.accounts_dimensions_id;
         const amount = parseFloat(String(posting.amount)) || 0;
@@ -180,7 +188,7 @@ router.get('/account-dimensions', async (req, res) => {
         dim.firstSeenDate = journalDate < dim.firstSeenDate ? journalDate : dim.firstSeenDate;
         dim.lastSeenDate = journalDate > dim.lastSeenDate ? journalDate : dim.lastSeenDate;
         
-        if (posting.type === 'D') {
+        if (type === 'D') {
           dim.totalDebit += amount;
         } else {
           dim.totalCredit += amount;
@@ -251,8 +259,14 @@ router.put('/opening-balances/:account', async (req, res) => {
       return res.status(400).json({ success: false, error: 'amount must be a finite number' });
     }
 
-    await setOpeningBalance(account, round2(amount));
-    res.json({ success: true, account, amount: round2(amount) });
+    const rounded = round2(amount);
+    if (rounded === 0) {
+      await deleteOpeningBalance(account);
+      return res.json({ success: true, account, amount: 0, removed: true });
+    }
+
+    await setOpeningBalance(account, rounded);
+    res.json({ success: true, account, amount: rounded });
   } catch (error) {
     console.error('Error saving opening balance:', error);
     res.status(500).json({
@@ -379,6 +393,7 @@ router.get('/account-balances', async (req, res) => {
     // Process all journals
     let skippedJournals = 0;
     for (const journal of journals) {
+      if (journal.is_deleted || journal.registered === false) continue;
       const journalDate = new Date(journal.effective_date);
       if (isNaN(journalDate.getTime())) {
         // A journal with a missing/unparseable effective_date can't be bucketed
@@ -390,6 +405,7 @@ router.get('/account-balances', async (req, res) => {
       const postings: Posting[] = journal.postings || [];
 
       for (const posting of postings) {
+        if (posting.is_deleted) continue;
         const accNum = String(posting.accounts_id);
         if (!accountBalances.has(accNum)) continue;
 

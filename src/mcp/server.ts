@@ -63,7 +63,7 @@ export function createMcpServer(): Server {
       tools: [
         {
           name: 'query_api',
-          description: 'Query the e-Financials API through the safety proxy. Supports GET requests to read accounts, journals, transactions, invoices, etc. All write operations (POST/PUT/PATCH/DELETE) are captured and queued for human approval.',
+          description: 'Query the e-Financials API through the safety proxy using read-only GET requests to read accounts, journals, transactions, invoices, etc. To propose write operations (POST/PUT/PATCH/DELETE), use propose_change instead.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -101,6 +101,10 @@ export function createMcpServer(): Server {
               data: {
                 type: 'object',
                 description: 'Deprecated alias for request body payload (use body)',
+              },
+              params: {
+                type: 'object',
+                description: 'Optional query parameters for the request',
               },
               description: {
                 type: 'string',
@@ -289,9 +293,27 @@ export function createMcpServer(): Server {
 
 // Handler implementations
 
+const ALLOWED_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const VALID_STATUSES = new Set(['pending', 'approved', 'rejected']);
+
+function normalizeQueryParams(params: unknown): Record<string, string> {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return {};
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params as Record<string, unknown>)) {
+    if (v !== undefined && v !== null) {
+      result[k] = String(v);
+    }
+  }
+  return result;
+}
+
 async function handleQueryApi(args: any) {
-  const endpoint = args.endpoint.startsWith('/') ? args.endpoint : `/${args.endpoint}`;
-  const params = args.params || {};
+  const rawEndpoint = typeof args?.endpoint === 'string' ? args.endpoint.trim() : '';
+  if (!rawEndpoint) {
+    throw new Error('endpoint must be a non-empty string');
+  }
+  const endpoint = rawEndpoint.startsWith('/') ? rawEndpoint : `/${rawEndpoint}`;
+  const params = args?.params && typeof args.params === 'object' ? args.params : {};
 
   try {
     const result = await forwardReadRequest('GET', endpoint, params, {});
@@ -318,14 +340,19 @@ async function handleQueryApi(args: any) {
 }
 
 async function handleProposeChange(args: any) {
-  const { endpoint, method, description } = args;
+  const rawEndpoint = typeof args?.endpoint === 'string' ? args.endpoint.trim() : '';
+  const { method, description } = args ?? {};
   const bodyPayload = args?.body ?? args?.data ?? null;
 
-  if (!endpoint || !method) {
+  if (!rawEndpoint || typeof method !== 'string' || !method.trim()) {
     throw new Error('endpoint and method are required');
   }
 
-  const normalizedMethod = String(method).toUpperCase();
+  const normalizedMethod = method.trim().toUpperCase();
+  if (!ALLOWED_WRITE_METHODS.has(normalizedMethod)) {
+    throw new Error(`Unsupported method "${normalizedMethod}". Allowed write methods: POST, PUT, PATCH, DELETE`);
+  }
+
   const bodyRequiredMethods = ['POST', 'PUT', 'PATCH'];
   if (bodyRequiredMethods.includes(normalizedMethod) && bodyPayload === null) {
     throw new Error('body is required for POST, PUT, and PATCH methods');
@@ -349,12 +376,12 @@ async function handleProposeChange(args: any) {
   } else {
     const changesetName = description
       ? `Proposed: ${description.substring(0, 50)}${description.length > 50 ? '...' : ''}`
-      : `Proposed ${normalizedMethod} to ${endpoint}`;
+      : `Proposed ${normalizedMethod} to ${rawEndpoint}`;
 
     const changeset = {
       id: randomUUID(),
       name: changesetName,
-      description: description || `Proposed ${normalizedMethod} request to ${endpoint}`,
+      description: description || `Proposed ${normalizedMethod} request to ${rawEndpoint}`,
       status: 'pending' as const,
       createdAt: new Date().toISOString(),
       resolvedAt: null,
@@ -370,11 +397,11 @@ async function handleProposeChange(args: any) {
     id: randomUUID(),
     changesetId,
     method: normalizedMethod,
-    path: endpoint.startsWith('/') ? endpoint : `/${endpoint}`,
-    originalUrl: endpoint,
+    path: rawEndpoint.startsWith('/') ? rawEndpoint : `/${rawEndpoint}`,
+    originalUrl: rawEndpoint,
     headers: { 'Content-Type': 'application/json' },
     body: bodyPayload === null ? null : JSON.stringify(bodyPayload),
-    query: {},
+    query: normalizeQueryParams(args?.params),
     status: 'pending' as const,
     createdAt: new Date().toISOString(),
     resolvedAt: null,
@@ -537,7 +564,11 @@ async function handleDiscoverOpeningBalances(args: any) {
 }
 
 async function handleListPendingChanges(args: any) {
-  const status: 'pending' | 'approved' | 'rejected' = args?.status || 'pending';
+  const rawStatus = args?.status ?? 'pending';
+  if (!VALID_STATUSES.has(rawStatus)) {
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, or rejected`);
+  }
+  const status = rawStatus as 'pending' | 'approved' | 'rejected';
   const changes = await getPendingChanges(status, args?.changesetId);
 
   if (changes.length === 0) {
@@ -565,12 +596,13 @@ async function handleListPendingChanges(args: any) {
             status: c.status,
             changesetId: c.changesetId,
             createdAt: c.createdAt,
-            body: c.body ? JSON.parse(c.body) : null,
+            body: tryParseJson(c.body),
             // Outcome of the human review: execution result for approved
             // changes, rejection reason / execution error for rejected ones.
             resolvedAt: c.resolvedAt,
             response: tryParseJson(c.response),
             error: c.error,
+            rejectionReason: c.rejectionReason ?? null,
           })),
           null,
           2
@@ -581,7 +613,11 @@ async function handleListPendingChanges(args: any) {
 }
 
 async function handleListChangesets(args: any) {
-  const changesets = await getChangesets(args?.status);
+  const rawStatus = args?.status;
+  if (rawStatus !== undefined && !VALID_STATUSES.has(rawStatus)) {
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, or rejected`);
+  }
+  const changesets = await getChangesets(rawStatus as 'pending' | 'approved' | 'rejected' | undefined);
 
   if (changesets.length === 0) {
     return {
@@ -616,14 +652,18 @@ async function handleListChangesets(args: any) {
 }
 
 async function handleGetChangesetDetails(args: any) {
-  const result = await getChangesetWithChanges(args.id);
+  const id = typeof args?.id === 'string' ? args.id.trim() : '';
+  if (!id) {
+    throw new Error('id must be a non-empty string');
+  }
+  const result = await getChangesetWithChanges(id);
 
   if (!result) {
     return {
       content: [
         {
           type: 'text',
-          text: `Changeset not found: ${args.id}`,
+          text: `Changeset not found: ${id}`,
         },
       ],
       isError: true,
@@ -650,11 +690,12 @@ async function handleGetChangesetDetails(args: any) {
             path: c.path,
             status: c.status,
             createdAt: c.createdAt,
-            body: c.body ? JSON.parse(c.body) : null,
+            body: tryParseJson(c.body),
             resolvedAt: c.resolvedAt,
             resolvedBy: c.resolvedBy,
             response: tryParseJson(c.response),
             error: c.error,
+            rejectionReason: c.rejectionReason ?? null,
           })),
         }, null, 2),
       },
