@@ -1,6 +1,6 @@
-import { forwardReadRequest } from './executor';
+import { forwardReadRequest, UpstreamApiError } from './executor';
 import { fetchAllJournals } from './journals';
-import { setOpeningBalance } from '../db';
+import { replaceOpeningBalances } from '../db';
 
 // Opening balances entered in e-arveldaja are stored as a journal with
 // operation_type INITIAL ("Algbilansi seadistamine"). The /journals list
@@ -36,9 +36,13 @@ async function fetchJournalById(id: number): Promise<any | null> {
   try {
     const journal = await forwardReadRequest('GET', `/journals/${id}`, {}, {});
     return journal && journal.id !== undefined ? journal : null;
-  } catch {
-    // 409 "No such object" — the id belongs to another company or nothing.
-    return null;
+  } catch (err) {
+    // 404 / 409 ("No such object") means the id belongs to another tenant or doesn't exist.
+    // Re-throw auth (401/403), rate-limit (429), 5xx, and network errors so they aren't masked.
+    if (err instanceof UpstreamApiError && (err.status === 404 || err.status === 409)) {
+      return null;
+    }
+    throw err;
   }
 }
 
@@ -77,10 +81,27 @@ async function discoverInitialJournal(opts: {
   }
 
   const maxProbes = Math.min(Math.max(opts.maxProbes ?? DEFAULT_MAX_PROBES, 1), MAX_MAX_PROBES);
+  // Build candidate IDs by interleaving IDs strictly below the earliest listed
+  // journal (descending from ids[0] - 1, where an INITIAL journal created
+  // before any regular entry lives) with the gaps between early listed journals.
+  const belowCandidates: number[] = [];
+  for (let id = ids[0] - 1; id >= 1 && belowCandidates.length < maxProbes; id--) {
+    belowCandidates.push(id);
+  }
+  const gapCandidates: number[] = [];
+  for (let i = 1; i < ids.length && gapCandidates.length < maxProbes; i++) {
+    for (let id = ids[i - 1] + 1; id < ids[i] && gapCandidates.length < maxProbes; id++) {
+      gapCandidates.push(id);
+    }
+  }
+
   const candidates: number[] = [];
-  for (let i = 1; i < ids.length && candidates.length < maxProbes; i++) {
-    for (let id = ids[i - 1] + 1; id < ids[i] && candidates.length < maxProbes; id++) {
-      candidates.push(id);
+  let bi = 0;
+  let gi = 0;
+  while (candidates.length < maxProbes && (bi < belowCandidates.length || gi < gapCandidates.length)) {
+    if (bi < belowCandidates.length) candidates.push(belowCandidates[bi++]);
+    if (candidates.length < maxProbes && gi < gapCandidates.length) {
+      candidates.push(gapCandidates[gi++]);
     }
   }
 
@@ -158,9 +179,7 @@ export async function discoverAndStoreOpeningBalances(opts: {
     throw new Error(`INITIAL journal ${journal.id} ("${journal.title}") has no usable postings`);
   }
 
-  for (const balance of balances) {
-    await setOpeningBalance(balance.account, balance.amount);
-  }
+  await replaceOpeningBalances(balances);
 
   return {
     journal: {

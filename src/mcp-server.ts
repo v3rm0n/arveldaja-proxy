@@ -10,7 +10,7 @@
 
 import './utils/env';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { initDatabase } from './db';
+import { initDatabase, closeDatabase } from './db';
 import { createMcpServer } from './mcp/server';
 
 async function main() {
@@ -20,6 +20,14 @@ async function main() {
   const transport = new StdioServerTransport();
   await createMcpServer().connect(transport);
   console.error('MCP Server running on stdio');
+
+  const shutdown = () => {
+    closeDatabase()
+      .catch(() => {})
+      .finally(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 main().catch((error) => {

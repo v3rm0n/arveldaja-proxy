@@ -1,106 +1,20 @@
 import { Router } from 'express';
 import { forwardReadRequest } from '../utils/executor';
-import { fetchAllJournals } from '../utils/journals';
 import { discoverAndStoreOpeningBalances } from '../utils/openingBalances';
+import {
+  getCompanyInfo,
+  getAccountDimensionsReport,
+  getAccountBalancesReport,
+} from '../utils/reporting';
 import { getOpeningBalances, setOpeningBalance, deleteOpeningBalance } from '../db';
 
 const router = Router();
-
-// Types
-interface Posting {
-  id: number;
-  accounts_id: number;
-  accounts_dimensions_id?: number;
-  type: 'D' | 'C';
-  amount: number;
-}
-
-interface AccountDimension {
-  id: number;
-  accounts_id: number;
-  title_est: string;
-  title_eng: string;
-}
-
-interface BalanceTracker {
-  openingBalance: number;
-  debitChange: number;
-  creditChange: number;
-}
-
-// Helper functions
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-async function fetchAccountDimensions(): Promise<Map<string, AccountDimension>> {
-  const dimensions = await forwardReadRequest('GET', '/account_dimensions', {}, {});
-  const dimensionMap = new Map<string, AccountDimension>();
-  
-  if (Array.isArray(dimensions)) {
-    dimensions.forEach((dim: AccountDimension) => {
-      dimensionMap.set(String(dim.id), dim);
-    });
-  }
-  
-  return dimensionMap;
-}
-
-function getDimensionName(dimId: number, dimensionMap: Map<string, AccountDimension>): string {
-  const dimInfo = dimensionMap.get(String(dimId));
-  return dimInfo?.title_est || dimInfo?.title_eng || `Dimension ${dimId}`;
-}
-
-function updateBalance(tracker: BalanceTracker, posting: Pick<Posting, 'type' | 'amount'>, journalDate: Date, start: Date, end: Date): void {
-  const amount = posting.amount;
-  
-  if (journalDate < start) {
-    tracker.openingBalance += posting.type === 'D' ? amount : -amount;
-  } else if (journalDate <= end) {
-    if (posting.type === 'D') {
-      tracker.debitChange += amount;
-    } else {
-      tracker.creditChange += amount;
-    }
-  }
-}
-
-function calculateBalanceResult(tracker: BalanceTracker) {
-  const totalChange = tracker.debitChange - tracker.creditChange;
-  return {
-    openingBalance: round2(tracker.openingBalance),
-    debitChange: round2(tracker.debitChange),
-    creditChange: round2(tracker.creditChange),
-    totalChange: round2(totalChange),
-    closingBalance: round2(tracker.openingBalance + totalChange),
-  };
-}
-
-// Routes
-router.get('/company', async (req, res) => {
+router.get('/company', async (_req, res) => {
   try {
-    const [vatInfo, invoiceInfo, bankAccounts] = await Promise.all([
-      forwardReadRequest('GET', '/vat_info', {}, {}),
-      forwardReadRequest('GET', '/invoice_info', {}, {}),
-      forwardReadRequest('GET', '/bank_accounts', {}, {}),
-    ]);
-
-    res.json({
-      success: true,
-      company: {
-        name: invoiceInfo.invoice_company_name || 'Unknown',
-        address: invoiceInfo.address || null,
-        email: invoiceInfo.email || null,
-        phone: invoiceInfo.phone || null,
-        fax: invoiceInfo.fax || null,
-        website: invoiceInfo.webpage || null,
-        vatNumber: vatInfo.vat_number || null,
-        taxNumber: vatInfo.tax_refnumber || null,
-        bankAccounts: bankAccounts || [],
-        invoiceSettings: {
-          emailSubject: invoiceInfo.invoice_email_subject || null,
-          emailBody: invoiceInfo.invoice_email_body || null,
-        },
-      },
-    });
+    const company = await getCompanyInfo();
+    res.json({ success: true, company });
   } catch (error) {
     console.error('Error fetching company info:', error);
     res.status(500).json({
@@ -111,7 +25,7 @@ router.get('/company', async (req, res) => {
   }
 });
 
-router.get('/accounts', async (req, res) => {
+router.get('/accounts', async (_req, res) => {
   try {
     const accounts = await forwardReadRequest('GET', '/accounts', {}, {});
     res.json({ success: true, accounts });
@@ -137,72 +51,8 @@ router.get('/account-dimensions', async (req, res) => {
       });
     }
 
-    const accountId = String(account);
-    const [dimensionMap, journals] = await Promise.all([
-      fetchAccountDimensions(),
-      fetchAllJournals(),
-    ]);
-
-    const dimensions = new Map<number, {
-      dimensionId: number;
-      name: string;
-      firstSeenDate: string;
-      lastSeenDate: string;
-      transactionCount: number;
-      totalDebit: number;
-      totalCredit: number;
-    }>();
-
-    for (const journal of journals) {
-      const journalDate = journal.effective_date;
-      const postings: Posting[] = journal.postings || [];
-
-      for (const posting of postings) {
-        if (String(posting.accounts_id) !== accountId || !posting.accounts_dimensions_id) continue;
-
-        const dimId = posting.accounts_dimensions_id;
-        const amount = parseFloat(String(posting.amount)) || 0;
-
-        if (!dimensions.has(dimId)) {
-          dimensions.set(dimId, {
-            dimensionId: dimId,
-            name: getDimensionName(dimId, dimensionMap),
-            firstSeenDate: journalDate,
-            lastSeenDate: journalDate,
-            transactionCount: 0,
-            totalDebit: 0,
-            totalCredit: 0,
-          });
-        }
-
-        const dim = dimensions.get(dimId)!;
-        dim.transactionCount++;
-        dim.firstSeenDate = journalDate < dim.firstSeenDate ? journalDate : dim.firstSeenDate;
-        dim.lastSeenDate = journalDate > dim.lastSeenDate ? journalDate : dim.lastSeenDate;
-        
-        if (posting.type === 'D') {
-          dim.totalDebit += amount;
-        } else {
-          dim.totalCredit += amount;
-        }
-      }
-    }
-
-    const result = Array.from(dimensions.values())
-      .map(d => ({
-        ...d,
-        totalDebit: round2(d.totalDebit),
-        totalCredit: round2(d.totalCredit),
-        netBalance: round2(d.totalDebit - d.totalCredit),
-      }))
-      .sort((a, b) => a.dimensionId - b.dimensionId);
-
-    res.json({
-      success: true,
-      account: accountId,
-      totalDimensions: result.length,
-      dimensions: result,
-    });
+    const report = await getAccountDimensionsReport(String(account));
+    res.json({ success: true, ...report });
   } catch (error) {
     console.error('Error fetching account dimensions:', error);
     res.status(500).json({
@@ -213,14 +63,8 @@ router.get('/account-dimensions', async (req, res) => {
   }
 });
 
-// Opening balances: account balances carried into e-arveldaja when bookkeeping
-// was started there. The e-Financials API has no endpoint for them, so they are
-// stored locally and added on top of journal-derived balances. Positive amount
-// = debit balance (assets), negative = credit balance (liabilities/equity); a
-// complete set should sum to zero.
-
 // GET /api/opening-balances
-router.get('/opening-balances', async (req, res) => {
+router.get('/opening-balances', async (_req, res) => {
   try {
     const balances = await getOpeningBalances();
     res.json({
@@ -251,8 +95,14 @@ router.put('/opening-balances/:account', async (req, res) => {
       return res.status(400).json({ success: false, error: 'amount must be a finite number' });
     }
 
-    await setOpeningBalance(account, round2(amount));
-    res.json({ success: true, account, amount: round2(amount) });
+    const rounded = round2(amount);
+    if (rounded === 0) {
+      await deleteOpeningBalance(account);
+      return res.json({ success: true, account, amount: 0, removed: true });
+    }
+
+    await setOpeningBalance(account, rounded);
+    res.json({ success: true, account, amount: rounded });
   } catch (error) {
     console.error('Error saving opening balance:', error);
     res.status(500).json({
@@ -264,12 +114,6 @@ router.put('/opening-balances/:account', async (req, res) => {
 });
 
 // POST /api/opening-balances/discover  body: { journalId?: number, maxProbes?: number }
-// Finds the company's INITIAL journal (the opening balance entry, hidden from
-// the /journals list but retrievable by id), converts its postings to signed
-// opening balances and stores them locally. Pass journalId when known (visible
-// in e-arveldaja); otherwise the id gaps between listed journals are probed in
-// ascending order (the INITIAL journal sits among the earliest ids), which can
-// take a minute. Read-only towards e-Financials.
 router.post('/opening-balances/discover', async (req, res) => {
   try {
     const journalId = req.body?.journalId !== undefined && req.body.journalId !== ''
@@ -330,132 +174,21 @@ router.get('/account-balances', async (req, res) => {
     }
 
     const accountNumbers = accounts
-      ? String(accounts).split(',').map(a => a.trim()).filter(Boolean)
+      ? String(accounts).split(',').map((a) => a.trim()).filter(Boolean)
       : [];
 
-    const shouldIncludeDimensions = includeDimensions === 'true' || includeDimensions === '1';
-
-    const [accountsData, dimensionMap, journals, openingBalanceRows] = await Promise.all([
-      forwardReadRequest('GET', '/accounts', {}, {}),
-      fetchAccountDimensions(),
-      fetchAllJournals(),
-      getOpeningBalances(),
-    ]);
-
-    const accountMap = new Map<string, any>();
-    if (Array.isArray(accountsData)) {
-      accountsData.forEach((acc: any) => accountMap.set(String(acc.id), acc));
-    }
-
-    const targetAccountNumbers = accountNumbers.length > 0
-      ? accountNumbers
-      : Array.from(accountMap.keys());
-
-    // Parse the period boundaries as explicit UTC instants. journal effective_date
-    // values are date-only (YYYY-MM-DD) and parse to UTC midnight, so the period
-    // bounds must use the same basis — otherwise a server in a non-UTC timezone
-    // would bucket boundary-day journals into the wrong period (opening vs change).
-    const start = new Date(`${String(startDate).slice(0, 10)}T00:00:00.000Z`);
-    const end = new Date(`${String(endDate).slice(0, 10)}T23:59:59.999Z`);
-
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid startDate or endDate; expected YYYY-MM-DD',
-      });
-    }
-
-    // Track balances per account
-    const accountBalances = new Map<string, BalanceTracker>();
-    const dimensionBalances = new Map<string, Map<number, BalanceTracker>>();
-
-    targetAccountNumbers.forEach(accNum => {
-      accountBalances.set(accNum, { openingBalance: 0, debitChange: 0, creditChange: 0 });
-      if (shouldIncludeDimensions) {
-        dimensionBalances.set(accNum, new Map());
-      }
+    const report = await getAccountBalancesReport({
+      startDate: String(startDate),
+      endDate: String(endDate),
+      accounts: accountNumbers,
+      includeDimensions: includeDimensions === 'true' || includeDimensions === '1',
     });
 
-    // Process all journals
-    let skippedJournals = 0;
-    for (const journal of journals) {
-      const journalDate = new Date(journal.effective_date);
-      if (isNaN(journalDate.getTime())) {
-        // A journal with a missing/unparseable effective_date can't be bucketed
-        // into opening vs. period change. Skip it but surface the count so the
-        // omission is visible rather than silently dropped from the totals.
-        skippedJournals++;
-        continue;
-      }
-      const postings: Posting[] = journal.postings || [];
-
-      for (const posting of postings) {
-        const accNum = String(posting.accounts_id);
-        if (!accountBalances.has(accNum)) continue;
-
-        const amount = parseFloat(String(posting.amount)) || 0;
-        const postingWithAmount = { ...posting, amount };
-
-        // Update account balance
-        updateBalance(accountBalances.get(accNum)!, postingWithAmount, journalDate, start, end);
-
-        // Update dimension balance if applicable
-        if (shouldIncludeDimensions && posting.accounts_dimensions_id) {
-          const dimsForAccount = dimensionBalances.get(accNum)!;
-          const dimId = posting.accounts_dimensions_id;
-          
-          if (!dimsForAccount.has(dimId)) {
-            dimsForAccount.set(dimId, { openingBalance: 0, debitChange: 0, creditChange: 0 });
-          }
-          
-          updateBalance(dimsForAccount.get(dimId)!, postingWithAmount, journalDate, start, end);
-        }
-      }
-    }
-
-    // Apply stored opening balances (see GET/PUT /api/opening-balances). They
-    // represent the balance carried into e-arveldaja before any journal entry
-    // existed, so they always feed the period's opening balance.
-    for (const ob of openingBalanceRows) {
-      const tracker = accountBalances.get(ob.account);
-      if (tracker) {
-        tracker.openingBalance += ob.amount;
-      }
-    }
-
-    // Build response
-    const result = targetAccountNumbers.map(accNum => {
-      const acc = accountMap.get(accNum);
-      const accountResult: any = {
-        accountNumber: accNum,
-        accountName: acc?.name_est || acc?.name_eng || 'Unknown',
-        ...calculateBalanceResult(accountBalances.get(accNum)!),
-      };
-
-      if (shouldIncludeDimensions) {
-        const dims = dimensionBalances.get(accNum)!;
-        accountResult.dimensions = Array.from(dims.entries())
-          .map(([dimId, tracker]) => ({
-            dimensionId: dimId,
-            name: getDimensionName(dimId, dimensionMap),
-            ...calculateBalanceResult(tracker),
-          }))
-          .sort((a, b) => a.dimensionId - b.dimensionId);
-      }
-
-      return accountResult;
-    });
-
-    res.json({
-      success: true,
-      period: { startDate: String(startDate), endDate: String(endDate) },
-      totalJournalsProcessed: journals.length,
-      skippedJournals,
-      openingBalancesConfigured: openingBalanceRows.length > 0,
-      includeDimensions: shouldIncludeDimensions,
-      balances: result,
-    });
+    res.json({ success: true, ...report });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Invalid startDate')) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
     console.error('Error calculating account balances:', error);
     res.status(500).json({
       success: false,

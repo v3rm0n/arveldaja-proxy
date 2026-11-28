@@ -67,11 +67,15 @@ PORT=3000
 | `API_KEY_PUBLIC` | Yes | e-Financials API public key (sent in `X-AUTH-KEY`) |
 | `API_KEY_PASSWORD` | Yes | e-Financials API password (HMAC-SHA-384 signing key) |
 | `API_BASE_URL` | No | Defaults to the demo environment `https://demo-rmp-api.rik.ee/v1` |
+| `HOST` | No | Bind host, defaults to `127.0.0.1` (localhost only) |
 | `PORT` | No | Server port, defaults to `3000` |
 | `DB_PATH` | No | SQLite database path; defaults to `pending_changes.db` in the project root (shared by the proxy and MCP servers) |
 | `ALLOWED_ORIGINS` | No | Comma-separated CORS allowlist; defaults to `http://localhost:<PORT>` |
 | `MCP_ALLOWED_HOSTS` | No | Comma-separated `Host` headers accepted on `/mcp` (DNS rebinding protection); defaults to `localhost` and `127.0.0.1` with and without the port |
-| `PROXY_AUTH_TOKEN` | No | When set, all write operations (proxy writes, approvals, rejections, deletes) and all MCP-over-HTTP requests require this token via `Authorization: Bearer <token>` or `X-Proxy-Token` header. The review UI picks it up from `?token=<token>` in the URL. |
+| `PROXY_AUTH_TOKEN` | No | When set, proxy writes and all MCP-over-HTTP requests require this token via `Authorization: Bearer <token>` or `X-Proxy-Token`. Also gates `/api/*` management mutations unless `APPROVAL_AUTH_TOKEN` is set separately. |
+| `APPROVAL_AUTH_TOKEN` | No | Optional separate secret for human review actions (`approve`, `reject`, `retry`, `edit`, `delete`, opening balances under `/api/*`). Set this alongside `PROXY_AUTH_TOKEN` so MCP client configs cannot self-approve writes. The review UI picks it up from `?token=<token>`. |
+| `REQUIRE_AUTH_FOR_READS` | No | Set to `true` to also require a valid auth token on read API/proxy endpoints |
+| `API_TIMEOUT_MS` | No | Upstream e-Financials fetch timeout in milliseconds (default `30000`) |
 
 ### 3. Run
 
@@ -186,7 +190,7 @@ If `PROXY_AUTH_TOKEN` is set, every MCP request needs it (MCP messages are all P
 }
 ```
 
-The proxy token only gates access to the proxy itself — it is not an e-Financials API credential, so it is acceptable in the client config. Agents can only read data and propose changes with it; execution still requires human approval in the review UI.
+Set `APPROVAL_AUTH_TOKEN` separately from `PROXY_AUTH_TOKEN` so the token in your MCP client config can only read and propose changes, while approvals/executions in the review UI require `APPROVAL_AUTH_TOKEN`.
 
 ### Over stdio (alternative)
 
@@ -207,15 +211,23 @@ In both setups the server reads the API credentials from the `.env` file in the 
 
 ### MCP Tools Available
 
-**Reading:**
-- `query_api` - Query any e-Financials endpoint
+**Reading & Reporting:**
+- `query_api` - Query any e-Financials endpoint (`GET`)
+- `get_company_info` - Aggregated company details (VAT, invoice settings, bank IBANs)
+- `get_account_balances` - Computed opening/period/closing balances (with cached pagination and local opening balances)
+- `get_account_dimensions` - Dimension usage statistics for an account
+
+**Opening Balances (local proxy metadata):**
+- `get_opening_balances` - List locally stored opening balances
+- `set_opening_balances` - Set or remove local opening balances
+- `discover_opening_balances` - Auto-discover opening balances from e-arveldaja's hidden `INITIAL` journal
 
 **Proposing:**
-- `propose_change` - Propose changes (captured, not executed); pass `changesetId` to group related changes
+- `propose_change` - Propose changes (captured, not executed); pass `changesetId` to group related changes and optional `params` for query parameters
 - `create_changeset` - Create a changeset to group related proposals for a single review
 
 **Checking:**
-- `list_pending_changes` - See proposed changes; filter by `status` to see execution results or rejection reasons
+- `list_pending_changes` - See proposed changes; filter by `status` (`pending`, `approved`, `rejected`, `failed`) to see execution results, errors, or rejection reasons
 - `list_changesets` - View all changesets
 - `get_changeset_details` - Review a changeset including each change's outcome
 
@@ -249,16 +261,19 @@ curl -X POST http://localhost:3000/proxy/v1/journals \
 ### Management API
 
 - `GET /api/status` - Server environment (`demo` / `production`), API base URL, auth-token requirement, and credential status (no secrets)
-- `GET /api/changes` - List all changes (optional `?status=pending|approved|rejected`)
+- `GET /api/changes` - List changes (optional `?status=pending|approved|rejected|failed&limit=50&offset=0`)
 - `GET /api/changes/:id` - Get specific change
-- `POST /api/changes/:id/approve` - Approve and execute (auto-syncs parent changeset status when all child changes resolve)
+- `PATCH /api/changes/:id` - Edit a `pending` or `failed` change payload before approving
+- `POST /api/changes/:id/approve` - Approve and execute (auto-syncs parent changeset status; rejects environment mismatch)
 - `POST /api/changes/:id/reject` - Reject change with optional `reason` (auto-syncs parent changeset status)
+- `POST /api/changes/:id/retry` - Reset a `failed` change back to `pending`
 - `DELETE /api/changes/:id` - Delete a change
-- `GET /api/changesets` - List changesets with summary counts, HTTP methods, journal totals, and balance flags (optional `?status=pending|approved|rejected`)
+- `GET /api/changesets` - List changesets with summary counts, HTTP methods, journal totals, and balance flags (optional `?status=pending|approved|rejected|failed&limit=50&offset=0`)
 - `GET /api/changesets/:id` - Get changeset with changes
 - `POST /api/changesets` - Create a changeset (body: `{name, description?}`)
 - `POST /api/changesets/:id/approve` - Approve and execute all pending changes in changeset
 - `POST /api/changesets/:id/reject` - Reject all pending changes in changeset
+- `POST /api/changesets/:id/retry` - Reset all `failed` changes in a changeset back to `pending`
 - `POST /api/changesets/:id/changes` - Move changes into a changeset (body: `{changeIds: [...]}`)
 - `DELETE /api/changesets/:id` - Delete one changeset and its captured changes
 - `DELETE /api/changesets` - Delete all changesets (optional `?status=pending|approved|rejected`)
@@ -299,8 +314,9 @@ npm run build      # Compile TypeScript
 npm run dev        # Run with hot reload
 npm start          # Run production build (includes the /mcp endpoint)
 npm run mcp        # Run standalone stdio MCP server
-npm run lint       # Run ESLint
+npm run lint       # Run ESLint (src, tests, and public/app.js)
 npm run typecheck  # Run TypeScript check
+npm test           # Run automated test suite (node:test)
 ```
 
 ## Project Structure

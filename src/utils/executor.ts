@@ -1,16 +1,159 @@
 import { PendingChange, ApiCredentials } from '../types';
 
 const DEFAULT_BASE_URL = 'https://demo-rmp-api.rik.ee/v1';
+const DEFAULT_TIMEOUT_MS = 30_000;
 
-// Ensure a resolved request URL stays on the configured API host. `new URL(path, base)`
-// will silently discard the base if `path` contains its own scheme/authority (e.g. an
-// absolute "https://evil.com/..."), which would send the signed auth headers to an
-// arbitrary host. Reject anything that doesn't resolve to the base origin.
-function assertSameOrigin(url: URL, baseUrl: string): void {
-  const baseOrigin = new URL(baseUrl).origin;
-  if (url.origin !== baseOrigin) {
+export class UpstreamApiError extends Error {
+  public readonly status: number;
+  public readonly body: unknown;
+
+  constructor(status: number, body: unknown) {
+    const serialized = typeof body === 'string' ? body : JSON.stringify(body);
+    super(`API error: ${status} - ${serialized}`);
+    this.name = 'UpstreamApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function getTimeoutMs(): number {
+  const parsed = Number(process.env.API_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS;
+}
+
+function appendQueryParams(url: URL, query: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(query)) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null && item !== '') {
+          url.searchParams.append(key, String(item));
+        }
+      }
+    } else if (value !== undefined && value !== null && value !== '') {
+      url.searchParams.append(key, String(value));
+    }
+  }
+}
+
+async function parseUpstreamResponse(response: Response): Promise<any> {
+  if (response.status === 204 || response.status === 205) {
+    if (!response.ok) {
+      throw new UpstreamApiError(response.status, null);
+    }
+    return null;
+  }
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text.trim().length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!response.ok) {
+    throw new UpstreamApiError(response.status, parsed);
+  }
+
+  return parsed;
+}
+
+export function transformJournalPayload(bodyObj: any): any {
+  if (!bodyObj || typeof bodyObj !== 'object') return bodyObj;
+
+  const normalize = (payload: any) => {
+    const copy = { ...payload };
+    if (copy.description && !copy.title) {
+      copy.title = copy.description;
+    }
+    return copy;
+  };
+
+  if (Array.isArray(bodyObj.transactions) && !bodyObj.postings) {
+    const postings = [];
+    for (const tx of bodyObj.transactions) {
+      const amount = parseFloat(String(tx.amount));
+      if (!Number.isFinite(amount)) {
+        throw new Error(`Invalid transaction amount: ${String(tx.amount)}`);
+      }
+      const currency = tx.cl_currencies_id || tx.currency || 'EUR';
+
+      const buildPosting = (accountRaw: unknown, type: 'D' | 'C', dimensionRaw: unknown) => {
+        const accountId = parseInt(String(accountRaw), 10);
+        if (!Number.isInteger(accountId)) {
+          throw new Error(`Invalid account code: ${String(accountRaw)}`);
+        }
+        const posting: Record<string, unknown> = {
+          accounts_id: accountId,
+          type,
+          amount,
+          base_amount: amount,
+          cl_currencies_id: currency,
+          is_deleted: false,
+        };
+        if (dimensionRaw !== undefined && dimensionRaw !== null && dimensionRaw !== '') {
+          const dimId = Number(dimensionRaw);
+          posting.accounts_dimensions_id = Number.isFinite(dimId) ? dimId : dimensionRaw;
+        }
+        if (typeof tx.description === 'string' && tx.description.trim()) {
+          posting.description = tx.description;
+        }
+        if (tx.client_id !== undefined && tx.client_id !== null) {
+          posting.client_id = tx.client_id;
+        }
+        return posting;
+      };
+
+      if (tx.debit_account) {
+        postings.push(
+          buildPosting(tx.debit_account, 'D', tx.debit_dimension_id ?? tx.accounts_dimensions_id)
+        );
+      }
+      if (tx.credit_account) {
+        postings.push(
+          buildPosting(tx.credit_account, 'C', tx.credit_dimension_id ?? tx.accounts_dimensions_id)
+        );
+      }
+    }
+
+    const apiBody = normalize({
+      ...bodyObj,
+      postings,
+    });
+    delete apiBody.transactions;
+    return apiBody;
+  }
+
+  return normalize(bodyObj);
+}
+
+// Ensure a resolved request URL stays on the configured API host AND within
+// its base path (e.g. /v1/). `new URL(path, base)` silently discards the base
+// if `path` contains a scheme/authority ("https://evil.com/...") or escapes
+// the base path via leading "//" or ".." segments.
+export function resolveApiUrl(rawPath: string, rawBaseUrl: string): URL {
+  const baseUrl = rawBaseUrl.endsWith('/') ? rawBaseUrl : `${rawBaseUrl}/`;
+  const parsedBase = new URL(baseUrl);
+  const basePathPrefix = parsedBase.pathname; // always ends with '/'
+
+  const apiPath = rawPath.replace(/^\/proxy/, '');
+  // Strip any leading base path prefix (e.g. /v1/) and all leading slashes
+  // so relative resolution stays inside baseUrl.
+  const withoutBasePrefix = apiPath.startsWith(basePathPrefix)
+    ? apiPath.slice(basePathPrefix.length)
+    : apiPath.replace(/^\/v1\//, '');
+  const cleanPath = withoutBasePrefix.replace(/^\/+/, '');
+
+  const url = new URL(cleanPath, baseUrl);
+  if (url.origin !== parsedBase.origin) {
     throw new Error(`Refusing to forward request to non-allowlisted host: ${url.origin}`);
   }
+  if (!url.pathname.startsWith(basePathPrefix)) {
+    throw new Error(`Refusing to forward request outside API base path: ${url.pathname}`);
+  }
+  return url;
 }
 
 export async function executeChange(change: PendingChange): Promise<any> {
@@ -26,76 +169,20 @@ export async function executeChange(change: PendingChange): Promise<any> {
     throw new Error('API credentials not configured');
   }
   
-  // Convert proxy path to API path: /proxy/v1/xxx -> /v1/xxx
-  const apiPath = change.path.replace(/^\/proxy/, '');
-  
-  // Build full URL - strip /v1 from path since baseUrl already has it
-  const baseUrl = credentials.baseUrl.endsWith('/') ? credentials.baseUrl : credentials.baseUrl + '/';
-  const pathWithoutV1 = apiPath.replace(/^\/v1\//, '');
-  const cleanPath = pathWithoutV1.startsWith('/') ? pathWithoutV1.slice(1) : pathWithoutV1;
-  const url = new URL(cleanPath, baseUrl);
-  assertSameOrigin(url, baseUrl);
-  Object.entries(change.query).forEach(([key, value]) => {
-    if (value) url.searchParams.append(key, value);
-  });
+  const url = resolveApiUrl(change.path, credentials.baseUrl);
+  appendQueryParams(url, change.query || {});
   
   // Import auth module dynamically to avoid circular deps
   const { signRequest } = await import('./auth');
   
-  // Generate fresh auth headers - path must include /v1 prefix for signing
-  const signPath = apiPath.startsWith('/v1/') ? apiPath : '/v1' + (apiPath.startsWith('/') ? apiPath : '/' + apiPath);
-  const authHeaders = signRequest(change.method, signPath, credentials);
+  // Generate fresh auth headers using the exact resolved pathname
+  const authHeaders = signRequest(change.method, url.pathname, credentials);
   
   // Transform body format if needed (transactions -> postings)
   let requestBody = change.body;
   if (change.body && change.path.includes('/journals')) {
-    try {
-      const bodyObj = JSON.parse(change.body);
-      const normalizeJournalPayload = (payload: any) => {
-        if (payload.description && !payload.title) {
-          payload.title = payload.description;
-        }
-        return payload;
-      };
-
-      if (bodyObj.transactions && !bodyObj.postings) {
-        // Convert simplified format to API format
-        const postings = [];
-        for (const tx of bodyObj.transactions) {
-          if (tx.debit_account) {
-            postings.push({
-              accounts_id: parseInt(tx.debit_account),
-              type: 'D',
-              amount: parseFloat(tx.amount),
-              base_amount: parseFloat(tx.amount),
-              cl_currencies_id: 'EUR',
-              is_deleted: false,
-            });
-          }
-          if (tx.credit_account) {
-            postings.push({
-              accounts_id: parseInt(tx.credit_account),
-              type: 'C',
-              amount: parseFloat(tx.amount),
-              base_amount: parseFloat(tx.amount),
-              cl_currencies_id: 'EUR',
-              is_deleted: false,
-            });
-          }
-        }
-        
-        const apiBody = normalizeJournalPayload({
-          ...bodyObj,
-          postings,
-        });
-        delete apiBody.transactions;
-        requestBody = JSON.stringify(apiBody);
-      } else {
-        requestBody = JSON.stringify(normalizeJournalPayload(bodyObj));
-      }
-    } catch (e) {
-      console.error('Failed to transform body:', e);
-    }
+    const bodyObj = JSON.parse(change.body);
+    requestBody = JSON.stringify(transformJournalPayload(bodyObj));
   }
   
   // Execute request
@@ -106,22 +193,17 @@ export async function executeChange(change: PendingChange): Promise<any> {
       ...authHeaders,
     },
     body: requestBody || undefined,
+    signal: AbortSignal.timeout(getTimeoutMs()),
   });
   
-  const responseData = await response.json();
-  
-  if (!response.ok) {
-    throw new Error(`API error: ${response.status} - ${JSON.stringify(responseData)}`);
-  }
-  
-  return responseData;
+  return parseUpstreamResponse(response);
 }
 
 export async function forwardReadRequest(
   method: string,
   path: string,
-  query: Record<string, string>,
-  _headers: Record<string, string>
+  query: Record<string, unknown>,
+  _headers: Record<string, string> = {}
 ): Promise<any> {
   const credentials: ApiCredentials = {
     apiKeyId: process.env.API_KEY_ID || '',
@@ -134,24 +216,11 @@ export async function forwardReadRequest(
     throw new Error('API credentials not configured');
   }
   
-  // Normalize path to avoid duplicating /v1 when callers pass /v1/* or /proxy/v1/*
-  const apiPath = path.replace(/^\/proxy/, '');
-  const normalizedPath = apiPath.startsWith('/v1/')
-    ? apiPath
-    : `/v1${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`;
-
-  // Build full URL from normalized path (without leading /v1)
-  const baseUrl = credentials.baseUrl.endsWith('/') ? credentials.baseUrl : credentials.baseUrl + '/';
-  const pathWithoutV1 = normalizedPath.replace(/^\/v1\//, '');
-  const cleanPath = pathWithoutV1.startsWith('/') ? pathWithoutV1.slice(1) : pathWithoutV1;
-  const url = new URL(cleanPath, baseUrl);
-  assertSameOrigin(url, baseUrl);
-  Object.entries(query).forEach(([key, value]) => {
-    if (value) url.searchParams.append(key, value);
-  });
+  const url = resolveApiUrl(path, credentials.baseUrl);
+  appendQueryParams(url, query || {});
   
   const { signRequest } = await import('./auth');
-  const authHeaders = signRequest(method, normalizedPath, credentials);
+  const authHeaders = signRequest(method, url.pathname, credentials);
   
   const response = await fetch(url.toString(), {
     method,
@@ -159,13 +228,8 @@ export async function forwardReadRequest(
       'Content-Type': 'application/json',
       ...authHeaders,
     },
+    signal: AbortSignal.timeout(getTimeoutMs()),
   });
   
-  const responseData = await response.json();
-  
-  if (!response.ok) {
-    throw new Error(`API error: ${response.status} - ${JSON.stringify(responseData)}`);
-  }
-  
-  return responseData;
+  return parseUpstreamResponse(response);
 }

@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "arveldaja": {
-      "command": "node",
-      "args": ["/full/path/to/arveldaja-proxy/dist/mcp-server.js"]
+      "type": "http",
+      "url": "http://localhost:3000/mcp"
     }
   }
 }

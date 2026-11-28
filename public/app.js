@@ -75,6 +75,8 @@
         modal: null, // { type, payload, submitting, previousFocus }
         deepLinkId: null,
         deepLinkHandled: false,
+        changesetsRequestSeq: 0,
+        lastRenderedQueueKey: null,
     };
 
     // -------------------------------------------------------------------------
@@ -160,25 +162,33 @@
             const postings = [];
             for (const tx of bodyObj.transactions) {
                 const amt = parseFloat(tx.amount);
-                if (tx.debit_account) {
-                    postings.push({
-                        accounts_id: parseInt(tx.debit_account, 10),
-                        type: 'D',
+                const currency = tx.cl_currencies_id || tx.currency || 'EUR';
+                const buildPosting = (accountRaw, type, dimRaw) => {
+                    const posting = {
+                        accounts_id: parseInt(accountRaw, 10),
+                        type,
                         amount: amt,
                         base_amount: amt,
-                        cl_currencies_id: 'EUR',
+                        cl_currencies_id: currency,
                         is_deleted: false,
-                    });
+                    };
+                    if (dimRaw !== undefined && dimRaw !== null && dimRaw !== '') {
+                        const dimId = Number(dimRaw);
+                        posting.accounts_dimensions_id = Number.isFinite(dimId) ? dimId : dimRaw;
+                    }
+                    if (typeof tx.description === 'string' && tx.description.trim()) {
+                        posting.description = tx.description;
+                    }
+                    if (tx.client_id !== undefined && tx.client_id !== null) {
+                        posting.client_id = tx.client_id;
+                    }
+                    return posting;
+                };
+                if (tx.debit_account) {
+                    postings.push(buildPosting(tx.debit_account, 'D', tx.debit_dimension_id ?? tx.accounts_dimensions_id));
                 }
                 if (tx.credit_account) {
-                    postings.push({
-                        accounts_id: parseInt(tx.credit_account, 10),
-                        type: 'C',
-                        amount: amt,
-                        base_amount: amt,
-                        cl_currencies_id: 'EUR',
-                        is_deleted: false,
-                    });
+                    postings.push(buildPosting(tx.credit_account, 'C', tx.credit_dimension_id ?? tx.accounts_dimensions_id));
                 }
             }
             const apiBody = normalize({ ...bodyObj, postings });
@@ -404,13 +414,17 @@
         document.getElementById('stat-approved-sub').textContent =
             `${c.approved === 1 ? 'change' : 'changes'} · ${cs.approved} ${cs.approved === 1 ? 'changeset' : 'changesets'}`;
 
-        document.getElementById('stat-rejected').textContent = c.rejected;
+        const rejectedOrFailedChanges = (c.rejected || 0) + (c.failed || 0);
+        const rejectedOrFailedCs = (cs.rejected || 0) + (cs.failed || 0);
+        document.getElementById('stat-rejected').textContent = rejectedOrFailedChanges;
         document.getElementById('stat-rejected-sub').textContent =
-            `${c.rejected === 1 ? 'change' : 'changes'} · ${cs.rejected} ${cs.rejected === 1 ? 'changeset' : 'changesets'}`;
+            `${rejectedOrFailedChanges === 1 ? 'change' : 'changes'} · ${rejectedOrFailedCs} ${rejectedOrFailedCs === 1 ? 'changeset' : 'changesets'}`;
 
         document.getElementById('pill-count-pending').textContent = cs.pending;
         document.getElementById('pill-count-approved').textContent = cs.approved;
         document.getElementById('pill-count-rejected').textContent = cs.rejected;
+        const failedPill = document.getElementById('pill-count-failed');
+        if (failedPill) failedPill.textContent = cs.failed || 0;
         document.getElementById('pill-count-all').textContent = cs.total;
 
         const navBadge = document.getElementById('nav-pending-badge');
@@ -436,6 +450,7 @@
             pending: 'Pending Changesets',
             approved: 'Approved Changesets',
             rejected: 'Rejected Changesets',
+            failed: 'Failed Changesets',
             all: 'All Changesets',
         };
         document.getElementById('queue-heading').textContent = headingMap[state.filter] || 'Changesets';
@@ -472,7 +487,19 @@
         }
     }
 
+    function computeQueueRenderKey() {
+        const expanded = Array.from(state.expandedChangesets).sort();
+        const expandedDetails = expanded.map(id => [id, state.changesetDetailsCache.get(id) || null]);
+        return JSON.stringify({
+            filter: state.filter,
+            changesets: state.changesets,
+            expanded,
+            expandedDetails,
+        });
+    }
+
     async function loadChangesets({ silent = false } = {}) {
+        const reqSeq = ++state.changesetsRequestSeq;
         const loadingEl = document.getElementById('queue-loading');
         const listEl = document.getElementById('changesets-list');
         const emptyEl = document.getElementById('queue-empty');
@@ -487,6 +514,7 @@
 
         try {
             await loadStats();
+            if (reqSeq !== state.changesetsRequestSeq) return;
 
             // Smart initial default: if user hasn't explicitly picked a filter and there
             // are no pending changesets (but historical ones exist), show All so the
@@ -499,6 +527,7 @@
                 ? '/api/changesets'
                 : `/api/changesets?status=${encodeURIComponent(state.filter)}`;
             const { res, data } = await apiFetch(url);
+            if (reqSeq !== state.changesetsRequestSeq) return;
             if (!res.ok || !data || !data.success) {
                 throw new Error(data?.error || 'Failed to load changesets');
             }
@@ -520,11 +549,16 @@
                 await Promise.all(
                     Array.from(state.expandedChangesets).map(id => fetchChangesetDetails(id))
                 );
+                if (reqSeq !== state.changesetsRequestSeq) return;
             }
 
             loadingEl.classList.add('hidden');
             updateFilterUI();
-            renderChangesets();
+            const nextKey = computeQueueRenderKey();
+            if (!silent || nextKey !== state.lastRenderedQueueKey) {
+                renderChangesets();
+                state.lastRenderedQueueKey = nextKey;
+            }
             document.getElementById('last-updated').textContent = `Updated ${formatTimeNow()}`;
 
             // Handle /review/:id deep link once
@@ -533,6 +567,7 @@
                 await handleDeepLink(state.deepLinkId);
             }
         } catch (err) {
+            if (reqSeq !== state.changesetsRequestSeq) return;
             loadingEl.classList.add('hidden');
             errorEl.textContent = err.message || 'Failed to load changesets';
             errorEl.classList.remove('hidden');
@@ -568,7 +603,11 @@
                 ],
                 rejected: [
                     'No rejected changesets',
-                    'Rejected proposals and failed executions will be recorded here for auditability.',
+                    'Human-rejected proposals will be recorded here for auditability.',
+                ],
+                failed: [
+                    'No failed changesets',
+                    'Changesets that encountered an API execution error appear here and can be retried.',
                 ],
                 all: [
                     'No changesets yet',
@@ -581,9 +620,24 @@
             return;
         }
 
+        // Preserve open <details> previews across re-renders
+        const openDetailKeys = new Set();
+        listEl.querySelectorAll('details[data-details-key][open]').forEach(el => {
+            openDetailKeys.add(el.dataset.detailsKey);
+        });
+
         emptyEl.classList.add('hidden');
         listEl.classList.remove('hidden');
         listEl.innerHTML = state.changesets.map(cs => renderChangesetCard(cs)).join('');
+
+        if (openDetailKeys.size > 0) {
+            listEl.querySelectorAll('details[data-details-key]').forEach(el => {
+                if (openDetailKeys.has(el.dataset.detailsKey)) {
+                    el.open = true;
+                }
+            });
+        }
+        state.lastRenderedQueueKey = computeQueueRenderKey();
     }
 
     function renderMethodPills(methodCounts) {
@@ -657,6 +711,11 @@
                         ${isPending && cs.changesCount === 0 ? '<span class="empty-changeset-note">Empty changeset — move pending changes here or wait for agent writes.</span>' : ''}
                     </div>
                     <div class="changeset-actions-right">
+                        ${(cs.failedCount || 0) > 0 ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="retry-changeset" data-changeset-id="${escapeAttr(cs.id)}">
+                                ↻ Retry Failed (${cs.failedCount})
+                            </button>
+                        ` : ''}
                         ${isPending && pendingCount > 0 ? `
                             <button type="button" class="btn btn-reject btn-sm" data-action="reject-changeset" data-changeset-id="${escapeAttr(cs.id)}">
                                 Reject All
@@ -692,7 +751,7 @@
         let auditPanelHtml = '';
         if (!isPending) {
             if (responseObj) {
-                auditPanelHtml += renderApiResponse(responseObj);
+                auditPanelHtml += renderApiResponse(responseObj, change.id);
             }
             if (change.rejectionReason) {
                 auditPanelHtml += renderRejectionBox(change.rejectionReason, change.resolvedBy, change.resolvedAt);
@@ -724,7 +783,7 @@
 
                 <div class="change-card-body">
                     ${isJournal ? renderJournalEntry(bodyObj) : (bodyObj ? renderJsonPayload(bodyObj) : renderBodylessNotice(method, apiPath))}
-                    ${isPending ? renderApiRequestPreview(method, apiPath + queryStr, bodyObj, isJournal) : ''}
+                    ${isPending ? renderApiRequestPreview(method, apiPath + queryStr, bodyObj, isJournal, change.id) : ''}
                     ${auditPanelHtml}
                 </div>
 
@@ -733,6 +792,16 @@
                         <span style="font-size: 12px; color: var(--text-muted);">${resolvedSummary}</span>
                     </div>
                     <div class="change-card-footer-right">
+                        ${(isPending || change.status === 'failed') ? `
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="edit-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
+                                Edit…
+                            </button>
+                        ` : ''}
+                        ${change.status === 'failed' ? `
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="retry-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
+                                ↻ Retry
+                            </button>
+                        ` : ''}
                         ${isPending && otherPendingChangesets.length > 0 ? `
                             <button type="button" class="btn btn-ghost btn-sm" data-action="move-change" data-change-id="${escapeAttr(change.id)}" data-changeset-id="${escapeAttr(change.changesetId || '')}">
                                 Move…
@@ -836,7 +905,7 @@
         `;
     }
 
-    function renderApiRequestPreview(method, apiPathWithQuery, bodyObj, isJournal) {
+    function renderApiRequestPreview(method, apiPathWithQuery, bodyObj, isJournal, changeId) {
         const transformed = isJournal && bodyObj ? transformJournalBody(bodyObj) : bodyObj;
         const jsonString = transformed ? JSON.stringify(transformed, null, 2) : null;
 
@@ -851,7 +920,7 @@
                     <span>${escapeHtml(apiPathWithQuery)}</span>
                 </div>
                 ${jsonString ? `
-                    <details class="code-details">
+                    <details class="code-details" data-details-key="req-${escapeAttr(changeId || '')}">
                         <summary>View exact request body sent to e-Financials</summary>
                         <pre class="code-pre">${escapeHtml(jsonString)}</pre>
                     </details>
@@ -860,7 +929,7 @@
         `;
     }
 
-    function renderApiResponse(response) {
+    function renderApiResponse(response, changeId) {
         const parts = [];
         if (response.id !== undefined) parts.push(`<span><strong>Created ID:</strong> ${escapeHtml(response.id)}</span>`);
         if (response.no !== undefined) parts.push(`<span><strong>Journal No:</strong> ${escapeHtml(response.no)}</span>`);
@@ -872,7 +941,7 @@
                     <span class="detail-box-title">Execution Receipt</span>
                 </div>
                 ${parts.length > 0 ? `<div class="response-kv">${parts.join('')}</div>` : ''}
-                <details class="code-details">
+                <details class="code-details" data-details-key="res-${escapeAttr(changeId || '')}">
                     <summary>View full API response</summary>
                     <pre class="code-pre">${escapeHtml(JSON.stringify(response, null, 2))}</pre>
                 </details>
@@ -1057,7 +1126,7 @@
         return list.find(c => c.id === changeId) || null;
     }
 
-    function handleAuthError(res, data) {
+    function handleAuthError(res, _data) {
         if (res.status === 401) {
             showToast('Authentication token required for write operations.', 'warning');
             openAuthModal();
@@ -1212,10 +1281,14 @@
                         const failed = data.results.filter(r => !r.success);
                         const ok = data.results.length - failed.length;
                         showToast(
-                            `${ok} succeeded, ${failed.length} failed. Expand the changeset to see error details.`,
+                            `${ok} succeeded, ${failed.length} failed. Error details are expanded below.`,
                             'warning',
                             8000
                         );
+                        if (state.filter === 'pending') {
+                            state.filter = 'failed';
+                            state.userPickedFilter = true;
+                        }
                         state.expandedChangesets.add(changesetId);
                     } else if (!res.ok || !data?.success) {
                         throw new Error(data?.error || data?.message || 'Failed to approve changeset');
@@ -1410,6 +1483,108 @@
                 }
             },
         });
+    }
+
+    function openEditChangeModal(changeId, changesetId) {
+        const change = findChangeInCache(changesetId, changeId);
+        if (!change) return;
+        const prettyBody = change.body ? JSON.stringify(safeJsonParse(change.body) ?? change.body, null, 2) : '';
+
+        openModal({
+            title: 'Edit Change Payload',
+            confirmLabel: 'Save Changes',
+            confirmClass: 'btn-primary',
+            focusSelector: '#modal-edit-body',
+            bodyHtml: `
+                <div class="form-group">
+                    <label for="modal-edit-path">Endpoint Path</label>
+                    <input type="text" id="modal-edit-path" value="${escapeAttr(change.path)}" required>
+                </div>
+                <div class="form-group">
+                    <label for="modal-edit-body">JSON Body (leave empty for bodyless request)</label>
+                    <textarea id="modal-edit-body" rows="12" style="font-family: monospace; font-size: 12px;">${escapeHtml(prettyBody)}</textarea>
+                </div>
+            `,
+            onSubmit: async () => {
+                const pathVal = (document.getElementById('modal-edit-path')?.value || '').trim();
+                const bodyText = (document.getElementById('modal-edit-body')?.value || '').trim();
+                let parsedBody = null;
+                if (bodyText) {
+                    try {
+                        parsedBody = JSON.parse(bodyText);
+                    } catch {
+                        showToast('Body must be valid JSON.', 'warning');
+                        return;
+                    }
+                }
+                setModalSubmitting(true, 'Saving…');
+                try {
+                    const { res, data } = await apiFetch(`/api/changes/${encodeURIComponent(changeId)}`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: pathVal, body: parsedBody }),
+                    });
+                    if (handleAuthError(res, data)) {
+                        setModalSubmitting(false);
+                        return;
+                    }
+                    if (!res.ok || !data?.success) {
+                        throw new Error(data?.error || 'Failed to update change');
+                    }
+                    closeModal({ force: true });
+                    showToast('Change payload updated.', 'success');
+                    await loadChangesets({ silent: true });
+                } catch (err) {
+                    setModalSubmitting(false);
+                    showToast(`Update failed: ${err.message}`, 'error');
+                }
+            },
+        });
+    }
+
+    async function retryChange(changeId) {
+        try {
+            const { res, data } = await apiFetch(`/api/changes/${encodeURIComponent(changeId)}/retry`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({}),
+            });
+            if (handleAuthError(res, data)) return;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.error || 'Failed to retry change');
+            }
+            showToast('Change reset to pending.', 'success');
+            if (state.filter === 'failed') {
+                state.filter = 'pending';
+                state.userPickedFilter = true;
+            }
+            await loadChangesets({ silent: true });
+        } catch (err) {
+            showToast(`Retry failed: ${err.message}`, 'error');
+        }
+    }
+
+    async function retryChangeset(changesetId) {
+        try {
+            const { res, data } = await apiFetch(`/api/changesets/${encodeURIComponent(changesetId)}/retry`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({}),
+            });
+            if (handleAuthError(res, data)) return;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.error || 'Failed to retry changeset');
+            }
+            showToast(data.message || 'Failed changes reset to pending.', 'success');
+            if (state.filter === 'failed') {
+                state.filter = 'pending';
+                state.userPickedFilter = true;
+            }
+            state.expandedChangesets.add(changesetId);
+            await loadChangesets({ silent: true });
+        } catch (err) {
+            showToast(`Retry failed: ${err.message}`, 'error');
+        }
     }
 
     function openMoveChangeModal(changeId, currentChangesetId) {
@@ -2066,6 +2241,18 @@
                 openMoveChangeModal(trigger.dataset.changeId, trigger.dataset.changesetId);
                 break;
 
+            case 'edit-change':
+                openEditChangeModal(trigger.dataset.changeId, trigger.dataset.changesetId);
+                break;
+
+            case 'retry-change':
+                await retryChange(trigger.dataset.changeId);
+                break;
+
+            case 'retry-changeset':
+                await retryChangeset(trigger.dataset.changesetId);
+                break;
+
             case 'close-modal':
                 closeModal();
                 break;
@@ -2183,9 +2370,12 @@
 
         await loadChangesets();
 
-        // Silent background polling every 30s — pauses when modal is open or tab hidden
+        // Silent background polling every 30s — pauses when modal is open, tab hidden,
+        // or the reviewer is selecting text inside the queue.
         setInterval(() => {
             if (document.hidden || state.modal || state.activeTab !== 'review') return;
+            const sel = window.getSelection?.()?.toString();
+            if (sel && sel.trim().length > 0) return;
             loadChangesets({ silent: true });
         }, 30000);
     }

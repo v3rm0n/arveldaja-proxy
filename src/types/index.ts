@@ -1,8 +1,10 @@
+export type ChangeStatus = 'pending' | 'approved' | 'rejected' | 'failed';
+
 export interface Changeset {
   id: string;
   name: string;
   description?: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: ChangeStatus;
   createdAt: string;
   resolvedAt: string | null;
   resolvedBy: string | null;
@@ -13,6 +15,7 @@ export interface ChangesetSummary extends Changeset {
   pendingCount: number;
   approvedCount: number;
   rejectedCount: number;
+  failedCount: number;
   methodCounts: Record<string, number>;
   totalAmount: number | null;
   hasUnbalanced: boolean;
@@ -27,13 +30,14 @@ export interface PendingChange {
   headers: Record<string, string>;
   body: string | null;
   query: Record<string, string>;
-  status: 'pending' | 'approved' | 'rejected';
+  status: ChangeStatus;
   createdAt: string;
   resolvedAt: string | null;
   resolvedBy: string | null;
   response: string | null;
   error: string | null;
   rejectionReason?: string | null;
+  apiBaseUrl?: string | null;
 }
 
 export interface JournalEntry {

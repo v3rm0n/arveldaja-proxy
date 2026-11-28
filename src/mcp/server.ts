@@ -27,8 +27,14 @@ import {
   setOpeningBalance,
   deleteOpeningBalance,
 } from '../db';
+import { ChangeStatus } from '../types';
 import { forwardReadRequest } from '../utils/executor';
 import { discoverAndStoreOpeningBalances } from '../utils/openingBalances';
+import {
+  getCompanyInfo,
+  getAccountBalancesReport,
+  getAccountDimensionsReport,
+} from '../utils/reporting';
 
 // Where the human reviews proposals; must match the Express server's port.
 const REVIEW_URL = `http://localhost:${process.env.PORT || 3000}/review`;
@@ -63,7 +69,7 @@ export function createMcpServer(): Server {
       tools: [
         {
           name: 'query_api',
-          description: 'Query the e-Financials API through the safety proxy. Supports GET requests to read accounts, journals, transactions, invoices, etc. All write operations (POST/PUT/PATCH/DELETE) are captured and queued for human approval.',
+          description: 'Query the e-Financials API through the safety proxy using read-only GET requests to read accounts, journals, transactions, invoices, etc. To propose write operations (POST/PUT/PATCH/DELETE), use propose_change instead.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -101,6 +107,10 @@ export function createMcpServer(): Server {
               data: {
                 type: 'object',
                 description: 'Deprecated alias for request body payload (use body)',
+              },
+              params: {
+                type: 'object',
+                description: 'Optional query parameters for the request',
               },
               description: {
                 type: 'string',
@@ -186,8 +196,57 @@ export function createMcpServer(): Server {
           },
         },
         {
+          name: 'get_company_info',
+          description: 'Get aggregated company details from e-Financials (name, address, VAT/tax numbers, invoice settings, and bank accounts with IBANs). Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {},
+          },
+        },
+        {
+          name: 'get_account_balances',
+          description: 'Compute opening, period change (debit/credit/net), and closing balances per account for a date range, automatically applying cached journal pagination and locally stored opening balances. Much faster and smaller than paginating /journals via query_api. Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              startDate: {
+                type: 'string',
+                description: 'Period start date in YYYY-MM-DD format',
+              },
+              endDate: {
+                type: 'string',
+                description: 'Period end date in YYYY-MM-DD format',
+              },
+              accounts: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional list of account codes to include (e.g. ["1020", "5140"]). Omit for all accounts.',
+              },
+              includeDimensions: {
+                type: 'boolean',
+                description: 'Include per-dimension balance breakdowns (default false)',
+              },
+            },
+            required: ['startDate', 'endDate'],
+          },
+        },
+        {
+          name: 'get_account_dimensions',
+          description: 'Get dimension usage statistics (first/last seen dates, transaction count, total debit/credit, net balance) for a specific account across all journals. Read-only.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              account: {
+                type: 'string',
+                description: 'Account code (e.g. "1750")',
+              },
+            },
+            required: ['account'],
+          },
+        },
+        {
           name: 'list_pending_changes',
-          description: 'List proposed changes and their review status. Defaults to changes awaiting human approval; pass status "approved" or "rejected" to see resolved changes including their execution result or rejection reason.',
+          description: 'List proposed changes and their review status. Defaults to changes awaiting human approval; pass status "approved", "rejected", or "failed" to see resolved changes including their execution result, error, or rejection reason.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -197,7 +256,7 @@ export function createMcpServer(): Server {
               },
               status: {
                 type: 'string',
-                enum: ['pending', 'approved', 'rejected'],
+                enum: ['pending', 'approved', 'rejected', 'failed'],
                 description: 'Optional: filter by status (default "pending")',
               },
             },
@@ -211,7 +270,7 @@ export function createMcpServer(): Server {
             properties: {
               status: {
                 type: 'string',
-                enum: ['pending', 'approved', 'rejected'],
+                enum: ['pending', 'approved', 'rejected', 'failed'],
                 description: 'Filter by status (optional)',
               },
             },
@@ -259,6 +318,15 @@ export function createMcpServer(): Server {
         case 'discover_opening_balances':
           return await handleDiscoverOpeningBalances(args);
 
+        case 'get_company_info':
+          return await handleGetCompanyInfo();
+
+        case 'get_account_balances':
+          return await handleGetAccountBalances(args);
+
+        case 'get_account_dimensions':
+          return await handleGetAccountDimensions(args);
+
         case 'list_pending_changes':
           return await handleListPendingChanges(args);
 
@@ -289,9 +357,27 @@ export function createMcpServer(): Server {
 
 // Handler implementations
 
+const ALLOWED_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const VALID_STATUSES = new Set<ChangeStatus>(['pending', 'approved', 'rejected', 'failed']);
+
+function normalizeQueryParams(params: unknown): Record<string, string> {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return {};
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params as Record<string, unknown>)) {
+    if (v !== undefined && v !== null) {
+      result[k] = String(v);
+    }
+  }
+  return result;
+}
+
 async function handleQueryApi(args: any) {
-  const endpoint = args.endpoint.startsWith('/') ? args.endpoint : `/${args.endpoint}`;
-  const params = args.params || {};
+  const rawEndpoint = typeof args?.endpoint === 'string' ? args.endpoint.trim() : '';
+  if (!rawEndpoint) {
+    throw new Error('endpoint must be a non-empty string');
+  }
+  const endpoint = rawEndpoint.startsWith('/') ? rawEndpoint : `/${rawEndpoint}`;
+  const params = args?.params && typeof args.params === 'object' ? args.params : {};
 
   try {
     const result = await forwardReadRequest('GET', endpoint, params, {});
@@ -318,14 +404,19 @@ async function handleQueryApi(args: any) {
 }
 
 async function handleProposeChange(args: any) {
-  const { endpoint, method, description } = args;
+  const rawEndpoint = typeof args?.endpoint === 'string' ? args.endpoint.trim() : '';
+  const { method, description } = args ?? {};
   const bodyPayload = args?.body ?? args?.data ?? null;
 
-  if (!endpoint || !method) {
+  if (!rawEndpoint || typeof method !== 'string' || !method.trim()) {
     throw new Error('endpoint and method are required');
   }
 
-  const normalizedMethod = String(method).toUpperCase();
+  const normalizedMethod = method.trim().toUpperCase();
+  if (!ALLOWED_WRITE_METHODS.has(normalizedMethod)) {
+    throw new Error(`Unsupported method "${normalizedMethod}". Allowed write methods: POST, PUT, PATCH, DELETE`);
+  }
+
   const bodyRequiredMethods = ['POST', 'PUT', 'PATCH'];
   if (bodyRequiredMethods.includes(normalizedMethod) && bodyPayload === null) {
     throw new Error('body is required for POST, PUT, and PATCH methods');
@@ -349,12 +440,12 @@ async function handleProposeChange(args: any) {
   } else {
     const changesetName = description
       ? `Proposed: ${description.substring(0, 50)}${description.length > 50 ? '...' : ''}`
-      : `Proposed ${normalizedMethod} to ${endpoint}`;
+      : `Proposed ${normalizedMethod} to ${rawEndpoint}`;
 
     const changeset = {
       id: randomUUID(),
       name: changesetName,
-      description: description || `Proposed ${normalizedMethod} request to ${endpoint}`,
+      description: description || `Proposed ${normalizedMethod} request to ${rawEndpoint}`,
       status: 'pending' as const,
       createdAt: new Date().toISOString(),
       resolvedAt: null,
@@ -370,11 +461,11 @@ async function handleProposeChange(args: any) {
     id: randomUUID(),
     changesetId,
     method: normalizedMethod,
-    path: endpoint.startsWith('/') ? endpoint : `/${endpoint}`,
-    originalUrl: endpoint,
+    path: rawEndpoint.startsWith('/') ? rawEndpoint : `/${rawEndpoint}`,
+    originalUrl: rawEndpoint,
     headers: { 'Content-Type': 'application/json' },
     body: bodyPayload === null ? null : JSON.stringify(bodyPayload),
-    query: {},
+    query: normalizeQueryParams(args?.params),
     status: 'pending' as const,
     createdAt: new Date().toISOString(),
     resolvedAt: null,
@@ -536,8 +627,50 @@ async function handleDiscoverOpeningBalances(args: any) {
   };
 }
 
+async function handleGetCompanyInfo() {
+  const company = await getCompanyInfo();
+  return {
+    content: [{ type: 'text', text: JSON.stringify(company, null, 2) }],
+  };
+}
+
+async function handleGetAccountBalances(args: any) {
+  const startDate = typeof args?.startDate === 'string' ? args.startDate.trim() : '';
+  const endDate = typeof args?.endDate === 'string' ? args.endDate.trim() : '';
+  if (!startDate || !endDate) {
+    throw new Error('startDate and endDate (YYYY-MM-DD) are required');
+  }
+  const accounts = Array.isArray(args?.accounts)
+    ? args.accounts.map((a: unknown) => String(a))
+    : undefined;
+  const report = await getAccountBalancesReport({
+    startDate,
+    endDate,
+    accounts,
+    includeDimensions: Boolean(args?.includeDimensions),
+  });
+  return {
+    content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+  };
+}
+
+async function handleGetAccountDimensions(args: any) {
+  const account = typeof args?.account === 'string' ? args.account.trim() : '';
+  if (!account) {
+    throw new Error('account code is required');
+  }
+  const report = await getAccountDimensionsReport(account);
+  return {
+    content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+  };
+}
+
 async function handleListPendingChanges(args: any) {
-  const status: 'pending' | 'approved' | 'rejected' = args?.status || 'pending';
+  const rawStatus = args?.status ?? 'pending';
+  if (!VALID_STATUSES.has(rawStatus)) {
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, rejected, or failed`);
+  }
+  const status = rawStatus as ChangeStatus;
   const changes = await getPendingChanges(status, args?.changesetId);
 
   if (changes.length === 0) {
@@ -565,12 +698,13 @@ async function handleListPendingChanges(args: any) {
             status: c.status,
             changesetId: c.changesetId,
             createdAt: c.createdAt,
-            body: c.body ? JSON.parse(c.body) : null,
+            body: tryParseJson(c.body),
             // Outcome of the human review: execution result for approved
             // changes, rejection reason / execution error for rejected ones.
             resolvedAt: c.resolvedAt,
             response: tryParseJson(c.response),
             error: c.error,
+            rejectionReason: c.rejectionReason ?? null,
           })),
           null,
           2
@@ -581,7 +715,11 @@ async function handleListPendingChanges(args: any) {
 }
 
 async function handleListChangesets(args: any) {
-  const changesets = await getChangesets(args?.status);
+  const rawStatus = args?.status;
+  if (rawStatus !== undefined && !VALID_STATUSES.has(rawStatus)) {
+    throw new Error(`Invalid status "${rawStatus}". Expected pending, approved, rejected, or failed`);
+  }
+  const changesets = await getChangesets(rawStatus as ChangeStatus | undefined);
 
   if (changesets.length === 0) {
     return {
@@ -616,14 +754,18 @@ async function handleListChangesets(args: any) {
 }
 
 async function handleGetChangesetDetails(args: any) {
-  const result = await getChangesetWithChanges(args.id);
+  const id = typeof args?.id === 'string' ? args.id.trim() : '';
+  if (!id) {
+    throw new Error('id must be a non-empty string');
+  }
+  const result = await getChangesetWithChanges(id);
 
   if (!result) {
     return {
       content: [
         {
           type: 'text',
-          text: `Changeset not found: ${args.id}`,
+          text: `Changeset not found: ${id}`,
         },
       ],
       isError: true,
@@ -650,11 +792,12 @@ async function handleGetChangesetDetails(args: any) {
             path: c.path,
             status: c.status,
             createdAt: c.createdAt,
-            body: c.body ? JSON.parse(c.body) : null,
+            body: tryParseJson(c.body),
             resolvedAt: c.resolvedAt,
             resolvedBy: c.resolvedBy,
             response: tryParseJson(c.response),
             error: c.error,
+            rejectionReason: c.rejectionReason ?? null,
           })),
         }, null, 2),
       },

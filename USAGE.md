@@ -58,8 +58,11 @@ PORT=3000
 
 ### Optional Security Settings
 
+- **`HOST`** - Bind address (defaults to `127.0.0.1` so the server only listens on localhost).
 - **`ALLOWED_ORIGINS`** - Comma-separated list of browser origins allowed by CORS. Defaults to `http://localhost:<PORT>` (the bundled review UI). Do not use a wildcard: it would let any website you visit issue cross-origin write/approval requests against the server.
-- **`PROXY_AUTH_TOKEN`** - Shared secret for write operations. When set, every mutating request (proxy writes, approvals, rejections, deletes) must present the token via an `Authorization: Bearer <token>` or `X-Proxy-Token` header. Reads stay open. The review UI picks the token up from `?token=<token>` in the URL and stores it in localStorage, so open `http://localhost:3000/review?token=<token>` once. Leave unset to disable the guard.
+- **`PROXY_AUTH_TOKEN`** - Shared secret for proxy writes and MCP-over-HTTP requests via `Authorization: Bearer <token>` or `X-Proxy-Token`. Also used for review UI management mutations unless `APPROVAL_AUTH_TOKEN` is set separately.
+- **`APPROVAL_AUTH_TOKEN`** - Separate secret for human review actions (`approve`, `reject`, `retry`, `edit`, `delete`, opening balances under `/api/*`). Recommended when using `PROXY_AUTH_TOKEN` in MCP client configs so agents cannot self-approve writes. Open `http://localhost:3000/review?token=<APPROVAL_AUTH_TOKEN>` once to store it in the browser.
+- **`REQUIRE_AUTH_FOR_READS`** - Set to `true` to also require a valid auth token on read API/proxy routes.
 
 ### Getting API Credentials
 
@@ -134,15 +137,23 @@ AI agents can interact with the system through the MCP server. Agents have:
 
 ### Available MCP Tools
 
-**Reading Data:**
-- `query_api` - Query any e-Financials endpoint
+**Reading & Reporting:**
+- `query_api` - Query any e-Financials endpoint (`GET`)
+- `get_company_info` - Aggregated company info (VAT, invoice settings, bank IBANs)
+- `get_account_balances` - Computed opening/period/closing balances (including local opening balances)
+- `get_account_dimensions` - Dimension usage statistics for an account
+
+**Opening Balances (local proxy metadata):**
+- `get_opening_balances` - List locally stored opening balances
+- `set_opening_balances` - Set or remove local opening balances
+- `discover_opening_balances` - Auto-discover opening balances from e-arveldaja's hidden `INITIAL` journal
 
 **Proposing Changes:**
-- `propose_change` - Submit changes for approval (captured, not executed); accepts a `changesetId` to group related changes
+- `propose_change` - Submit changes for approval (captured, not executed); accepts `changesetId` and optional `params`
 - `create_changeset` - Create a changeset to group related proposals into one review
 
 **Checking Status:**
-- `list_pending_changes` - See proposed changes; filter by `status` to see execution results or rejection reasons
+- `list_pending_changes` - See proposed changes; filter by `status` (`pending`, `approved`, `rejected`, `failed`) to see execution results, errors, or rejection reasons
 - `list_changesets` - View all changesets
 - `get_changeset_details` - Review a changeset including each change's outcome
 
@@ -161,7 +172,7 @@ With the proxy server running, point the client at the HTTP endpoint in `~/Libra
 }
 ```
 
-If you set `PROXY_AUTH_TOKEN`, add it as a header — all MCP messages are POSTs, so the write guard applies to them: `"headers": { "Authorization": "Bearer <your PROXY_AUTH_TOKEN>" }`. The proxy token is not an e-Financials credential; with it an agent can still only read and propose, never execute.
+If you set `PROXY_AUTH_TOKEN`, add it as a header — all MCP messages are POSTs, so the write guard applies to them: `"headers": { "Authorization": "Bearer <your PROXY_AUTH_TOKEN>" }`. Also set `APPROVAL_AUTH_TOKEN` to a separate value so the MCP token cannot be used to approve/execute changes.
 
 Alternatively, for clients that only support stdio servers:
 
@@ -291,11 +302,14 @@ curl http://localhost:3000/api/stats
 
 If `PROXY_AUTH_TOKEN` is set, add `-H "Authorization: Bearer <token>"` to all POST/DELETE examples above.
 
-### Reporting API
+### Reporting & Opening Balances API
 
 Aggregated views computed by the proxy from e-Financials data (used by the web UI):
 
 ```bash
+# Server environment & auth status (no secrets)
+curl http://localhost:3000/api/status
+
 # Company info (VAT registration, invoice settings, bank accounts)
 curl http://localhost:3000/api/company
 
@@ -307,6 +321,12 @@ curl "http://localhost:3000/api/account-balances?startDate=2024-01-01&endDate=20
 
 # Dimension usage statistics for an account
 curl "http://localhost:3000/api/account-dimensions?account=1750"
+
+# Local opening balances (list, set, delete, auto-discover)
+curl http://localhost:3000/api/opening-balances
+curl -X PUT http://localhost:3000/api/opening-balances/1020 -H "Content-Type: application/json" -d '{"amount": 2500}'
+curl -X DELETE http://localhost:3000/api/opening-balances/1020
+curl -X POST http://localhost:3000/api/opening-balances/discover -H "Content-Type: application/json" -d '{}'
 ```
 
 ## Common Tasks

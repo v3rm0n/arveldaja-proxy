@@ -9,6 +9,7 @@ import { forwardReadRequest } from './executor';
 const JOURNALS_CACHE_TTL_MS = 30_000;
 let journalsCache: { data: any[]; expiresAt: number } | null = null;
 let journalsInFlight: Promise<any[]> | null = null;
+let cacheGeneration = 0;
 
 async function fetchAllJournalsUncached(): Promise<any[]> {
   const allJournals: any[] = [];
@@ -39,14 +40,20 @@ export async function fetchAllJournals(): Promise<any[]> {
 
   // Coalesce concurrent callers onto a single in-flight fetch.
   if (!journalsInFlight) {
-    journalsInFlight = fetchAllJournalsUncached()
+    const gen = cacheGeneration;
+    const promise = fetchAllJournalsUncached()
       .then((data) => {
-        journalsCache = { data, expiresAt: Date.now() + JOURNALS_CACHE_TTL_MS };
+        if (gen === cacheGeneration) {
+          journalsCache = { data, expiresAt: Date.now() + JOURNALS_CACHE_TTL_MS };
+        }
         return data;
       })
       .finally(() => {
-        journalsInFlight = null;
+        if (journalsInFlight === promise) {
+          journalsInFlight = null;
+        }
       });
+    journalsInFlight = promise;
   }
 
   return journalsInFlight;
@@ -55,5 +62,7 @@ export async function fetchAllJournals(): Promise<any[]> {
 // Invalidate the journal cache. Call this after a write is executed so freshly
 // approved journals show up immediately instead of waiting for the TTL.
 export function invalidateJournalsCache(): void {
+  cacheGeneration++;
   journalsCache = null;
+  journalsInFlight = null;
 }
