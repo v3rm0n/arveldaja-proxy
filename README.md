@@ -33,6 +33,41 @@ Period balance explorer with quick presets, instant search, account-class filter
 
 ![Chart of Accounts & Opening Balances](screenshot-accounts.png)
 
+## Run with Docker
+
+With Docker and the Compose plugin installed, place `compose.yaml` and
+`.env.example` in the same directory. Copy the example to `.env` and set
+your e-arveldaja credentials and API URL there. Set `PROXY_AUTH_TOKEN` and
+`APPROVAL_AUTH_TOKEN` to two different random values. You can generate each
+with `openssl rand -hex 32`. Keep `.env` on your own machine. Credentials
+are passed to the container at startup.
+
+```bash
+cp .env.example .env
+# Edit .env before starting the app.
+docker compose up -d --wait
+```
+
+Open [the review dashboard](http://localhost:3000/review), select **Set Auth
+Token**, enter your approval token, and reload the page. Configure your MCP client for
+`http://localhost:3000/mcp` with `Authorization: Bearer <PROXY_AUTH_TOKEN>`.
+Compose publishes port 3000 on the host's loopback interface.
+
+The `arveldaja-data` volume holds SQLite data, including the approval queue
+and opening balances. It survives container recreation and `docker compose down`.
+Keep the volume when updating. To update, run `docker compose pull` followed
+by `docker compose up -d --wait`.
+
+The Docker workflow publishes Linux x86-64 and ARM64 images to GitHub Container
+Registry on pushes to `main`. The repository owner must make the package
+public after the first publish to allow anonymous pulls. To build and run
+from a checkout before the registry image is available, use:
+
+```bash
+docker build -t arveldaja-proxy:local .
+ARVELDAJA_IMAGE=arveldaja-proxy:local docker compose up -d --wait
+```
+
 ## Quick Start
 
 ### 1. Install dependencies

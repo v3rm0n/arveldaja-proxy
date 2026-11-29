@@ -1,0 +1,19 @@
+services:
+  arveldaja-proxy:
+    image: ${ARVELDAJA_IMAGE:-ghcr.io/v3rm0n/arveldaja-proxy:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DB_PATH: /data/pending_changes.db
+      REQUIRE_AUTH_FOR_READS: "true"
+      PROXY_AUTH_TOKEN: ${PROXY_AUTH_TOKEN:?Set PROXY_AUTH_TOKEN in .env}
+      APPROVAL_AUTH_TOKEN: ${APPROVAL_AUTH_TOKEN:?Set a separate APPROVAL_AUTH_TOKEN in .env}
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - arveldaja-data:/data
+
+volumes:
+  arveldaja-data:

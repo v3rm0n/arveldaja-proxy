@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!LICENSE
+!src/
+!src/**
+!public/
+!public/**
+**/.env*
+**/*.db*
+**/*.sqlite*
